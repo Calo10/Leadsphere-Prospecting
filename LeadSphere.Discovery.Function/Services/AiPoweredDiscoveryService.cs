@@ -64,7 +64,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             : Math.Max(1, _options.MaxCompaniesPerSearch);
         var batchSize = isPretest
             ? maxCompanies
-            : Math.Clamp(_options.CompaniesPerBatch, 5, 50);
+            : Math.Clamp(_options.CompaniesPerBatch, 5, 20);
         var maxBatches = isPretest
             ? 1
             : Math.Max(1, _options.MaxResearchBatches);
@@ -232,40 +232,37 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
     {
         var systemPrompt = """
             You are LeadSphere's B2B research agent (same job as a senior SDR researcher).
-            Return ONLY valid JSON:
+            Return ONLY valid JSON (no markdown) with this exact shape:
             {
               "companies": [
                 {
-                  "company": {
-                    "name": "string",
-                    "website": "https://...",
-                    "domain": "example.com",
-                    "industry": "string|null",
-                    "location": "city/region",
-                    "address": "street address or null",
-                    "description": "1-2 sentences",
-                    "employeeCount": number|null
-                  },
-                  "email": "public company inbox or null",
-                  "phone": "public phone or null",
-                  "buySignal": "why this company fits the ICP",
-                  "sourceUrl": "company website or known public source",
-                  "fitScore": 0.0-1.0,
-                  "confidenceScore": 0.0-1.0,
-                  "aiSummary": "one sentence"
+                  "name": "Acme Soft",
+                  "website": "https://acmesoft.com",
+                  "domain": "acmesoft.com",
+                  "industry": "Software",
+                  "location": "Bogotá, Colombia",
+                  "address": null,
+                  "description": "Nearshore product engineering studio.",
+                  "employeeCount": 80,
+                  "email": "info@acmesoft.com",
+                  "phone": null,
+                  "buySignal": "Sells nearshore software to US buyers",
+                  "sourceUrl": "https://acmesoft.com",
+                  "fitScore": 0.86,
+                  "confidenceScore": 0.7,
+                  "aiSummary": "LatAm nearshore software company"
                 }
               ]
             }
 
             Rules:
-            - Produce REAL operating companies that match the ICP. Prefer well-known / publicly findable firms.
-            - Do NOT use SerpAPI-style search tooling. Use your research knowledge to list concrete companies.
-            - Prefer companies with a real website domain.
-            - Company inboxes (info@, hello@, sales@, contact@) are allowed when commonly used; do not invent personal emails.
-            - Do not invent street addresses or phone numbers you are not reasonably confident about — omit instead.
-            - Never repeat companies already listed as excluded.
-            - Honor geo/industry constraints from the profile.
-            - Fill the requested batch size when possible.
+            - Produce REAL operating companies that match the ICP.
+            - Prefer companies with a real website/domain.
+            - Company inboxes (info@, hello@, sales@, contact@) are allowed; omit personal emails.
+            - Omit phone/address when unsure. Do not invent them.
+            - Never repeat excluded names/domains.
+            - Honor geo/industry constraints.
+            - Return as many companies as requested in this batch.
             """;
 
         var userPrompt = new StringBuilder();
@@ -307,20 +304,158 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         if (string.IsNullOrWhiteSpace(content))
             return [];
 
+        var leads = ParseResearchBatch(content);
+        if (leads.Count == 0)
+        {
+            _logger.LogWarning(
+                "AIPowered research batch parsed 0 companies. Raw content preview: {Preview}",
+                content.Length > 500 ? content[..500] : content);
+        }
+
+        return leads.Take(askFor).ToList();
+    }
+
+    private static List<SynthesizedLead> ParseResearchBatch(string content)
+    {
+        var json = StripCodeFence(content);
         try
         {
-            var parsed = JsonSerializer.Deserialize<ResearchBatch>(content, JsonDefaults.Web);
-            return parsed?.Companies?
-                .Where(c => c.Company is not null && !string.IsNullOrWhiteSpace(c.Company.Name))
-                .Take(askFor)
-                .ToList()
-                ?? [];
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            JsonElement array;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                array = root;
+            }
+            else if (!TryGetArray(root, out array, "companies", "Companies", "leads", "results", "items"))
+            {
+                return [];
+            }
+
+            var leads = new List<SynthesizedLead>();
+            foreach (var item in array.EnumerateArray())
+            {
+                var lead = MapLead(item);
+                if (lead?.Company is not null && !string.IsNullOrWhiteSpace(lead.Company.Name))
+                    leads.Add(lead);
+            }
+
+            return leads;
         }
-        catch (Exception ex)
+        catch
         {
-            _logger.LogWarning(ex, "Failed to parse AIPowered research batch JSON");
             return [];
         }
+    }
+
+    private static SynthesizedLead? MapLead(JsonElement item)
+    {
+        // Flat shape (preferred) or nested { company: {...}, email, ... }
+        var companyEl = item;
+        if (item.TryGetProperty("company", out var nested) || item.TryGetProperty("Company", out nested))
+            companyEl = nested;
+
+        var name = GetString(companyEl, "name", "Name");
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+
+        return new SynthesizedLead
+        {
+            Company = new AiCompanyData
+            {
+                Name = name.Trim(),
+                Website = GetString(companyEl, "website", "Website"),
+                Domain = GetString(companyEl, "domain", "Domain"),
+                Industry = GetString(companyEl, "industry", "Industry"),
+                Location = GetString(companyEl, "location", "Location"),
+                Address = GetString(companyEl, "address", "Address"),
+                Description = GetString(companyEl, "description", "Description"),
+                EmployeeCount = GetInt(companyEl, "employeeCount", "EmployeeCount")
+            },
+            Email = GetString(item, "email", "Email") ?? GetString(companyEl, "email", "Email"),
+            Phone = GetString(item, "phone", "Phone") ?? GetString(companyEl, "phone", "Phone"),
+            BuySignal = GetString(item, "buySignal", "BuySignal"),
+            SourceUrl = GetString(item, "sourceUrl", "SourceUrl") ?? GetString(companyEl, "website", "Website"),
+            FitScore = GetDouble(item, "fitScore", "FitScore") ?? 0.7,
+            ConfidenceScore = GetDouble(item, "confidenceScore", "ConfidenceScore") ?? 0.6,
+            AiSummary = GetString(item, "aiSummary", "AiSummary")
+        };
+    }
+
+    private static bool TryGetArray(JsonElement root, out JsonElement array, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Array)
+            {
+                array = el;
+                return true;
+            }
+        }
+
+        array = default;
+        return false;
+    }
+
+    private static string StripCodeFence(string content)
+    {
+        var trimmed = content.Trim();
+        if (!trimmed.StartsWith("```", StringComparison.Ordinal))
+            return trimmed;
+
+        var firstNl = trimmed.IndexOf('\n');
+        if (firstNl < 0)
+            return trimmed;
+        trimmed = trimmed[(firstNl + 1)..];
+        var end = trimmed.LastIndexOf("```", StringComparison.Ordinal);
+        if (end >= 0)
+            trimmed = trimmed[..end];
+        return trimmed.Trim();
+    }
+
+    private static string? GetString(JsonElement el, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String)
+            {
+                var value = prop.GetString();
+                if (!string.IsNullOrWhiteSpace(value))
+                    return value;
+            }
+        }
+
+        return null;
+    }
+
+    private static int? GetInt(JsonElement el, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!el.TryGetProperty(name, out var prop))
+                continue;
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var n))
+                return n;
+            if (prop.ValueKind == JsonValueKind.String && int.TryParse(prop.GetString(), out n))
+                return n;
+        }
+
+        return null;
+    }
+
+    private static double? GetDouble(JsonElement el, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!el.TryGetProperty(name, out var prop))
+                continue;
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var n))
+                return n;
+            if (prop.ValueKind == JsonValueKind.String && double.TryParse(prop.GetString(), out n))
+                return n;
+        }
+
+        return null;
     }
 
     private static bool IsRejectedByFeedback(SearchRecord search, string? domain, string? name)
@@ -337,29 +472,69 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         if (string.IsNullOrWhiteSpace(_openAi.ApiKey))
             throw new InvalidOperationException("OpenAI:ApiKey is not configured.");
 
+        var content = await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: true, cancellationToken);
+        if (content is not null)
+            return content;
+
+        // Some Azure deployments reject response_format; retry without it.
+        _logger.LogWarning("AIPowered OpenAI request with response_format failed; retrying without it");
+        return await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: false, cancellationToken);
+    }
+
+    private async Task<string?> SendChatAsync(
+        string systemPrompt,
+        string userPrompt,
+        bool includeResponseFormat,
+        CancellationToken cancellationToken)
+    {
         var useAzure = string.Equals(_openAi.Provider, "Azure", StringComparison.OrdinalIgnoreCase);
         object requestBody = useAzure
-            ? new
-            {
-                temperature = 0.4,
-                response_format = new { type = "json_object" },
-                messages = new object[]
+            ? includeResponseFormat
+                ? new
                 {
-                    new { role = "system", content = systemPrompt },
-                    new { role = "user", content = userPrompt }
+                    temperature = 0.4,
+                    max_tokens = 8000,
+                    response_format = new { type = "json_object" },
+                    messages = new object[]
+                    {
+                        new { role = "system", content = systemPrompt },
+                        new { role = "user", content = userPrompt }
+                    }
                 }
-            }
-            : new
-            {
-                model = _openAi.Model,
-                temperature = 0.4,
-                response_format = new { type = "json_object" },
-                messages = new object[]
+                : new
                 {
-                    new { role = "system", content = systemPrompt },
-                    new { role = "user", content = userPrompt }
+                    temperature = 0.4,
+                    max_tokens = 8000,
+                    messages = new object[]
+                    {
+                        new { role = "system", content = systemPrompt },
+                        new { role = "user", content = userPrompt }
+                    }
                 }
-            };
+            : includeResponseFormat
+                ? new
+                {
+                    model = _openAi.Model,
+                    temperature = 0.4,
+                    max_tokens = 8000,
+                    response_format = new { type = "json_object" },
+                    messages = new object[]
+                    {
+                        new { role = "system", content = systemPrompt },
+                        new { role = "user", content = userPrompt }
+                    }
+                }
+                : new
+                {
+                    model = _openAi.Model,
+                    temperature = 0.4,
+                    max_tokens = 8000,
+                    messages = new object[]
+                    {
+                        new { role = "system", content = systemPrompt },
+                        new { role = "user", content = userPrompt }
+                    }
+                };
 
         var client = _httpClientFactory.CreateClient("OpenAI");
         using var request = new HttpRequestMessage(HttpMethod.Post, BuildChatCompletionsEndpoint(useAzure));
@@ -371,14 +546,17 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         request.Content = new StringContent(JsonSerializer.Serialize(requestBody, JsonDefaults.Web), Encoding.UTF8, "application/json");
 
         using var response = await client.SendAsync(request, cancellationToken);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            _logger.LogError("AIPowered OpenAI request failed with status {StatusCode}: {Body}", (int)response.StatusCode, errorBody);
+            _logger.LogError(
+                "AIPowered OpenAI request failed with status {StatusCode}: {Body}",
+                (int)response.StatusCode,
+                body.Length > 1500 ? body[..1500] : body);
             return null;
         }
 
-        using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
+        using var document = JsonDocument.Parse(body);
         return document.RootElement
             .GetProperty("choices")[0]
             .GetProperty("message")
@@ -393,11 +571,6 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
         var resource = _openAi.Endpoint.TrimEnd('/');
         return new Uri($"{resource}/openai/deployments/{_openAi.Deployment}/chat/completions?api-version={_openAi.ApiVersion}");
-    }
-
-    private sealed class ResearchBatch
-    {
-        public List<SynthesizedLead> Companies { get; set; } = [];
     }
 
     private sealed class SynthesizedLead

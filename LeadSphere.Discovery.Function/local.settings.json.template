@@ -41,7 +41,7 @@
     "OpenAI__BaseUrl": "https://api.openai.com/v1/",
     "AIPoweredSearch__MaxCompaniesPerSearch": "500",
     "AIPoweredSearch__MinCompaniesTarget": "500",
-    "AIPoweredSearch__CompaniesPerBatch": "25",
-    "AIPoweredSearch__MaxResearchBatches": "25"
+    "AIPoweredSearch__CompaniesPerBatch": "15",
+    "AIPoweredSearch__MaxResearchBatches": "40"
   }
 }

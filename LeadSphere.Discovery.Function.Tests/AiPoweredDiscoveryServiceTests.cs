@@ -182,17 +182,11 @@ public class AiPoweredDiscoveryServiceTests
                     var n = Interlocked.Increment(ref _companySeq);
                     companies.Add(new
                     {
-                        company = new
-                        {
-                            name = $"Lead Co {n}",
-                            website = $"https://lead-{n}.example",
-                            domain = $"lead-{n}.example",
-                            industry = "Software",
-                            location = "Bogotá, Colombia",
-                            address = (string?)null,
-                            description = "Nearshore software",
-                            employeeCount = 40
-                        },
+                        name = $"Lead Co {n}",
+                        website = $"https://lead-{n}.example",
+                        domain = $"lead-{n}.example",
+                        industry = "Software",
+                        location = "Bogotá, Colombia",
                         email = $"info@lead-{n}.example",
                         phone = $"+1 555 01{n:00}",
                         buySignal = "Matches ICP",
