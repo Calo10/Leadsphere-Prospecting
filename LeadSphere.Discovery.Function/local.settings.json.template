@@ -41,10 +41,7 @@
     "OpenAI__BaseUrl": "https://api.openai.com/v1/",
     "AIPoweredSearch__MaxCompaniesPerSearch": "500",
     "AIPoweredSearch__MinCompaniesTarget": "500",
-    "AIPoweredSearch__MaxSearchQueries": "100",
-    "AIPoweredSearch__MaxResultsPerSearchQuery": "10",
-    "AIPoweredSearch__MaxWebSearchCallsPerSearch": "250",
-    "AIPoweredSearch__MaxResearchPasses": "10",
-    "AIPoweredSearch__PreferredWebProvider": "Bing"
+    "AIPoweredSearch__CompaniesPerBatch": "25",
+    "AIPoweredSearch__MaxResearchBatches": "25"
   }
 }

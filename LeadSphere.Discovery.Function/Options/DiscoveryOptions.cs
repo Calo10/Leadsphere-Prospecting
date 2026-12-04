@@ -72,19 +72,17 @@ public sealed class OpenAiOptions
     public string ApiVersion { get; set; } = "2025-01-01-preview";
 }
 
+/// <summary>
+/// Claude-style research: model-only company discovery. No SerpAPI / Bing / CSE web calls.
+/// </summary>
 public sealed class AIPoweredSearchOptions
 {
     public const string SectionName = "AIPoweredSearch";
 
     public int MaxCompaniesPerSearch { get; set; } = 500;
     public int MinCompaniesTarget { get; set; } = 500;
-    /// <summary>Queries per research pass. Keep high enough that 500 companies is reachable across passes.</summary>
-    public int MaxSearchQueries { get; set; } = 100;
-    public int MaxResultsPerSearchQuery { get; set; } = 10;
-    public int MaxWebSearchCallsPerSearch { get; set; } = 250;
-    public int MaxSegments { get; set; } = 8;
-    /// <summary>Initial plan + expansion passes when under MinCompaniesTarget.</summary>
-    public int MaxResearchPasses { get; set; } = 10;
-    /// <summary>Bing preferred; falls back to Google CSE. SerpAPI is never used in AIPowered mode.</summary>
-    public string PreferredWebProvider { get; set; } = "Bing";
+    /// <summary>Companies requested from the model per research batch.</summary>
+    public int CompaniesPerBatch { get; set; } = 25;
+    /// <summary>Max model research batches (500 / 25 = 20).</summary>
+    public int MaxResearchBatches { get; set; } = 25;
 }
