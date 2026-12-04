@@ -59,8 +59,7 @@ public class AiPoweredDiscoveryServiceTests
             }),
             MsOptions.Create(new WebSearchOptions
             {
-                Bing = new BingSearchOptions { ApiKey = "bing-key" },
-                SerpApi = new SerpApiOptions { ApiKey = "serp-key" }
+                Bing = new BingSearchOptions { ApiKey = "bing-key" }
             }),
             NullLogger<AiPoweredDiscoveryService>.Instance);
 
@@ -106,6 +105,46 @@ public class AiPoweredDiscoveryServiceTests
         // plan + synthesize + at least one expansion plan because inserted < MinCompaniesTarget
         http.RequestCount.Should().BeGreaterThan(4);
         webSearch.Calls.Should().BeGreaterThan(1);
+    }
+
+    [Fact]
+    public async Task RunAsync_fails_when_only_serpapi_is_configured()
+    {
+        var service = new AiPoweredDiscoveryService(
+            new FakeWebSearchService(),
+            new FakeWebScraperService(),
+            new FakeCompanyRepository(),
+            new FakeContactRepository(),
+            new FakeOpenAiHttpClientFactory(),
+            MsOptions.Create(new OpenAiOptions { Provider = "OpenAI", ApiKey = "k", BaseUrl = "https://openai.test/v1/" }),
+            MsOptions.Create(new AIPoweredSearchOptions()),
+            MsOptions.Create(new WebSearchOptions
+            {
+                Provider = "SerpApi",
+                SerpApi = new SerpApiOptions { ApiKey = "serp-key" }
+            }),
+            NullLogger<AiPoweredDiscoveryService>.Instance);
+
+        var act = () => service.RunAsync(
+            new DiscoveryJobMessage { JobId = Guid.NewGuid(), SearchId = Guid.NewGuid(), OrgId = Guid.NewGuid() },
+            new SearchRecord
+            {
+                Id = Guid.NewGuid(),
+                OrgId = Guid.NewGuid(),
+                Name = "t",
+                ProfileDescription = "Find nearshore software companies for US buyers now.",
+                TargetCompanies = true,
+                SearchMode = "AIPoweredSearch",
+                Status = "running"
+            },
+            new WebSearchContext(),
+            null,
+            isPretest: false,
+            tryAbort: (_, _, _, _) => Task.FromResult(false),
+            CancellationToken.None);
+
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*Bing*Google CSE*SerpAPI is Classic-only*");
     }
 
     private sealed class FakeWebSearchService : IWebSearchService

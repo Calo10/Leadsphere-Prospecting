@@ -84,6 +84,6 @@ public sealed class AIPoweredSearchOptions
     public int MaxSegments { get; set; } = 6;
     /// <summary>Initial plan + expansion passes when under MinCompaniesTarget.</summary>
     public int MaxResearchPasses { get; set; } = 5;
-    /// <summary>Bing preferred; falls back to Google CSE when Bing is not configured.</summary>
+    /// <summary>Bing preferred; falls back to Google CSE. SerpAPI is never used in AIPowered mode.</summary>
     public string PreferredWebProvider { get; set; } = "Bing";
 }

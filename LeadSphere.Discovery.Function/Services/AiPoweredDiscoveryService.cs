@@ -83,15 +83,16 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         var usedQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pendingResults = new Queue<WebSearchResult>();
         var emptyEnrichment = new CompanyEnrichmentData();
-        var providers = ResolveProviderChain(); // mutated at runtime to drop/promote providers
+        // AIPowered must NOT use SerpAPI — that is the Classic path. Cheap Bing/CSE only.
+        var providers = ResolveCheapProviderChain(); // mutated at runtime to drop/promote providers
         if (providers.Count == 0)
         {
             throw new InvalidOperationException(
-                "AIPoweredSearch needs WebSearch Bing, Google CSE, or SerpApi credentials configured.");
+                "AIPoweredSearch requires WebSearch Bing and/or Google CSE credentials. SerpAPI is Classic-only and will not be used.");
         }
 
         _logger.LogInformation(
-            "AIPoweredSearch {SearchId} provider chain: {Providers}",
+            "AIPoweredSearch {SearchId} cheap provider chain (no SerpAPI): {Providers}",
             search.Id,
             string.Join(" -> ", providers));
 
@@ -188,7 +189,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         {
             throw new InvalidOperationException(
                 webHits == 0
-                    ? "AIPoweredSearch finished with 0 web hits. Check Bing/Google/SerpApi keys and OpenAI leadsphere-discovery deployment."
+                    ? "AIPoweredSearch finished with 0 web hits. Check Bing/Google CSE keys and OpenAI leadsphere-discovery deployment (SerpAPI is not used in this mode)."
                     : "AIPoweredSearch found web pages but inserted 0 companies after scrape/extract. Check OpenAI leadsphere-discovery responses and fit filters.");
         }
 
@@ -385,16 +386,17 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         return [];
     }
 
-    private List<string> ResolveProviderChain()
+    private List<string> ResolveCheapProviderChain()
     {
         var chain = new List<string>();
         var preferred = string.IsNullOrWhiteSpace(_options.PreferredWebProvider)
-            ? _webSearchOptions.Provider
-            : _options.PreferredWebProvider;
-        preferred = preferred.Trim().ToLowerInvariant();
+            ? "bing"
+            : _options.PreferredWebProvider.Trim().ToLowerInvariant();
 
         void Add(string provider)
         {
+            if (provider is "serpapi")
+                return; // never on AIPowered
             if (chain.Contains(provider, StringComparer.OrdinalIgnoreCase))
                 return;
             if (provider is "bing" && string.IsNullOrWhiteSpace(_webSearchOptions.Bing.ApiKey))
@@ -403,29 +405,18 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 && (string.IsNullOrWhiteSpace(_webSearchOptions.Google.ApiKey)
                     || string.IsNullOrWhiteSpace(_webSearchOptions.Google.SearchEngineId)))
                 return;
-            if (provider is "serpapi" && string.IsNullOrWhiteSpace(_webSearchOptions.SerpApi.ApiKey))
-                return;
             chain.Add(provider);
         }
 
-        // Prefer the Function's configured provider first (dev already uses SerpApi).
-        if (preferred.Contains("serp", StringComparison.Ordinal))
-        {
-            Add("serpapi");
-            Add("bing");
-            Add("google");
-        }
-        else if (preferred.Contains("google", StringComparison.Ordinal))
+        if (preferred.Contains("google", StringComparison.Ordinal))
         {
             Add("google");
             Add("bing");
-            Add("serpapi");
         }
         else
         {
             Add("bing");
             Add("google");
-            Add("serpapi");
         }
 
         return chain;
