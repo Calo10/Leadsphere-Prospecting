@@ -77,7 +77,8 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         var seenDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var emptyEnrichment = new CompanyEnrichmentData();
-        var emptyBatches = 0;
+        var staleBatches = 0;
+        var maxStale = Math.Max(3, _options.MaxStaleBatches);
 
         _logger.LogInformation(
             "AIPoweredSearch {SearchId} model-only research: target {Target}, batchSize {BatchSize}, maxBatches {MaxBatches}",
@@ -94,14 +95,35 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
             var remaining = maxCompanies - companiesInserted;
             var askFor = Math.Min(batchSize, remaining);
-            var leads = await ResearchBatchAsync(
-                search,
-                askFor,
-                seenDomains,
-                seenNames,
-                companiesInserted,
-                minTarget,
-                cancellationToken);
+            List<SynthesizedLead> leads;
+            try
+            {
+                leads = await ResearchBatchAsync(
+                    search,
+                    askFor,
+                    seenDomains,
+                    seenNames,
+                    companiesInserted,
+                    minTarget,
+                    batch,
+                    cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Keep going toward 500 even if one model call times out / fails.
+                staleBatches++;
+                _logger.LogWarning(
+                    ex,
+                    "AIPoweredSearch {SearchId} batch {Batch} model call failed; stale={Stale}/{MaxStale}, inserted={Inserted}",
+                    search.Id,
+                    batch,
+                    staleBatches,
+                    maxStale,
+                    companiesInserted);
+                if (staleBatches >= maxStale)
+                    break;
+                continue;
+            }
 
             _logger.LogInformation(
                 "AIPoweredSearch {SearchId} batch {Batch}/{MaxBatches}: model returned {Count} leads (inserted {Inserted}/{Target})",
@@ -112,17 +134,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 companiesInserted,
                 minTarget);
 
-            if (leads.Count == 0)
-            {
-                emptyBatches++;
-                if (emptyBatches >= 2)
-                    break;
-                continue;
-            }
-
-            emptyBatches = 0;
             var insertedThisBatch = 0;
-
             foreach (var lead in leads)
             {
                 if (companiesInserted >= maxCompanies)
@@ -199,9 +211,24 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 }
             }
 
+            if (insertedThisBatch == 0)
+            {
+                staleBatches++;
+                _logger.LogInformation(
+                    "AIPoweredSearch {SearchId} batch {Batch} inserted 0 new companies (duplicates/empty). stale={Stale}/{MaxStale}",
+                    search.Id,
+                    batch,
+                    staleBatches,
+                    maxStale);
+                if (staleBatches >= maxStale)
+                    break;
+            }
+            else
+            {
+                staleBatches = 0;
+            }
+
             if (companiesInserted >= minTarget)
-                break;
-            if (insertedThisBatch == 0 && batch >= 3)
                 break;
         }
 
@@ -228,6 +255,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         IReadOnlyCollection<string> seenNames,
         int inserted,
         int target,
+        int batchNumber,
         CancellationToken cancellationToken)
     {
         var systemPrompt = """
@@ -260,10 +288,21 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             - Prefer companies with a real website/domain.
             - Company inboxes (info@, hello@, sales@, contact@) are allowed; omit personal emails.
             - Omit phone/address when unsure. Do not invent them.
-            - Never repeat excluded names/domains.
+            - Never repeat excluded names/domains. Every company in this batch MUST be new.
             - Honor geo/industry constraints.
             - Return as many companies as requested in this batch.
+            - Diversify: different countries/cities, niches, company sizes, and service lines across batches.
             """;
+
+        var angle = batchNumber switch
+        {
+            1 => "Focus on well-known / mid-market providers first.",
+            2 => "Focus on smaller boutique / specialized firms not in the exclude list.",
+            3 => "Focus on different countries/cities than the previous batch.",
+            4 => "Focus on AI/agents, automation, or product studios matching the ICP.",
+            5 => "Focus on staffing/staff-augmentation and dedicated team vendors.",
+            _ => $"Focus on a fresh niche angle for batch {batchNumber}; avoid popular names already excluded."
+        };
 
         var userPrompt = new StringBuilder();
         userPrompt.AppendLine("Search profile (ICP):");
@@ -283,20 +322,22 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         if (feedback?.HasAny == true)
             userPrompt.AppendLine(feedback.ToPromptBlock());
 
+        userPrompt.AppendLine($"Batch number: {batchNumber}");
+        userPrompt.AppendLine($"Batch angle: {angle}");
         userPrompt.AppendLine($"Already inserted: {inserted}");
         userPrompt.AppendLine($"Target company count: {target}");
         userPrompt.AppendLine($"Return exactly {askFor} NEW companies in this batch when possible.");
         if (seenNames.Count > 0)
         {
             userPrompt.AppendLine("Exclude these company names (already have):");
-            foreach (var name in seenNames.Take(80))
+            foreach (var name in seenNames.TakeLast(100))
                 userPrompt.AppendLine($"- {name}");
         }
 
         if (seenDomains.Count > 0)
         {
             userPrompt.AppendLine("Exclude these domains (already have):");
-            foreach (var domain in seenDomains.Take(80))
+            foreach (var domain in seenDomains.TakeLast(100))
                 userPrompt.AppendLine($"- {domain}");
         }
 
