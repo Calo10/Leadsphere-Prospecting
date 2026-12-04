@@ -35,7 +35,8 @@ public sealed class SearchRepository : ISearchRepository
                 criteria_json AS CriteriaJson,
                 status AS Status,
                 target_companies AS TargetCompanies,
-                target_contacts AS TargetContacts
+                target_contacts AS TargetContacts,
+                ISNULL(search_mode, N'ClassicSearch') AS SearchMode
             FROM ls_searches
             WHERE org_id = @OrgId AND id = @SearchId;";
 

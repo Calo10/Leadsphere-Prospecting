@@ -13,7 +13,8 @@ public interface IWebSearchService
         int maxResults,
         WebSearchContext? context,
         CancellationToken cancellationToken,
-        bool countAgainstBudget = true);
+        bool countAgainstBudget = true,
+        string? providerOverride = null);
 }
 
 public sealed class WebSearchService : IWebSearchService
@@ -41,7 +42,8 @@ public sealed class WebSearchService : IWebSearchService
         int maxResults,
         WebSearchContext? context,
         CancellationToken cancellationToken,
-        bool countAgainstBudget = true)
+        bool countAgainstBudget = true,
+        string? providerOverride = null)
     {
         if (countAgainstBudget)
         {
@@ -60,7 +62,9 @@ public sealed class WebSearchService : IWebSearchService
             }
         }
 
-        var provider = _options.Provider.Trim();
+        var provider = string.IsNullOrWhiteSpace(providerOverride)
+            ? _options.Provider.Trim()
+            : providerOverride.Trim();
         return provider.ToLowerInvariant() switch
         {
             "serpapi" => await SearchSerpApiAsync(query, maxResults, context, cancellationToken),

@@ -13,6 +13,7 @@ var host = new HostBuilder()
         services.Configure<DiscoveryOptions>(context.Configuration.GetSection(DiscoveryOptions.SectionName));
         services.Configure<WebSearchOptions>(context.Configuration.GetSection(WebSearchOptions.SectionName));
         services.Configure<OpenAiOptions>(context.Configuration.GetSection(OpenAiOptions.SectionName));
+        services.Configure<AIPoweredSearchOptions>(context.Configuration.GetSection(AIPoweredSearchOptions.SectionName));
         services.Configure<SignalEvaluationOptions>(context.Configuration.GetSection(SignalEvaluationOptions.SectionName));
 
         services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
@@ -36,6 +37,7 @@ var host = new HostBuilder()
         services.AddScoped<ILogoResolutionService, LogoResolutionService>();
         services.AddScoped<IEmailValidationService, EmailValidationService>();
         services.AddScoped<IOpenAiExtractionService, OpenAiExtractionService>();
+        services.AddScoped<IAiPoweredDiscoveryService, AiPoweredDiscoveryService>();
         services.AddScoped<IDiscoveryService, DiscoveryService>();
 
         services.AddHttpClient("WebSearch", client =>

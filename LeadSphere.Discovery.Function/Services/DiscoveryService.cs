@@ -27,6 +27,7 @@ public sealed class DiscoveryService : IDiscoveryService
     private readonly IContactDataEnrichmentService _contactData;
     private readonly ICompanyMarketDataService _marketData;
     private readonly IOpenAiExtractionService _openAi;
+    private readonly IAiPoweredDiscoveryService _aiPowered;
     private readonly ILocationResolutionService _locations;
     private readonly DiscoveryOptions _options;
     private readonly ILogger<DiscoveryService> _logger;
@@ -44,6 +45,7 @@ public sealed class DiscoveryService : IDiscoveryService
         IContactDataEnrichmentService contactData,
         ICompanyMarketDataService marketData,
         IOpenAiExtractionService openAi,
+        IAiPoweredDiscoveryService aiPowered,
         ILocationResolutionService locations,
         IOptions<DiscoveryOptions> options,
         ILogger<DiscoveryService> logger)
@@ -60,6 +62,7 @@ public sealed class DiscoveryService : IDiscoveryService
         _contactData = contactData;
         _marketData = marketData;
         _openAi = openAi;
+        _aiPowered = aiPowered;
         _locations = locations;
         _options = options.Value;
         _logger = logger;
@@ -137,7 +140,21 @@ public sealed class DiscoveryService : IDiscoveryService
                 ? Math.Min(8, _options.MaxResultsPerSearchQuery)
                 : _options.MaxResultsPerSearchQuery;
 
-            if (!search.TargetCompanies)
+            if (SearchModes.IsAiPowered(search.SearchMode) && search.TargetCompanies)
+            {
+                _logger.LogInformation(
+                    "Search {SearchId} using AIPoweredSearch mode",
+                    message.SearchId);
+                (companiesInserted, contactsInserted) = await _aiPowered.RunAsync(
+                    message,
+                    search,
+                    searchContext,
+                    locationHint,
+                    message.IsPretest,
+                    TryAbortIfCancelledAsync,
+                    cancellationToken);
+            }
+            else if (!search.TargetCompanies)
             {
                 contactsInserted = await DiscoverContactsOnlyAsync(
                     message,
