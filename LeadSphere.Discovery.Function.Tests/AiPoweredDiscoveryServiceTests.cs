@@ -59,7 +59,8 @@ public class AiPoweredDiscoveryServiceTests
             }),
             MsOptions.Create(new WebSearchOptions
             {
-                Bing = new BingSearchOptions { ApiKey = "bing-key" }
+                Bing = new BingSearchOptions { ApiKey = "bing-key" },
+                SerpApi = new SerpApiOptions { ApiKey = "serp-key" }
             }),
             NullLogger<AiPoweredDiscoveryService>.Instance);
 

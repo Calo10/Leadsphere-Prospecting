@@ -78,10 +78,22 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         var companiesInserted = 0;
         var contactsInserted = 0;
         var webCalls = 0;
+        var webHits = 0;
         var seenDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usedQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pendingResults = new Queue<WebSearchResult>();
         var emptyEnrichment = new CompanyEnrichmentData();
+        var providers = ResolveProviderChain();
+        if (providers.Count == 0)
+        {
+            throw new InvalidOperationException(
+                "AIPoweredSearch needs WebSearch Bing, Google CSE, or SerpApi credentials configured.");
+        }
+
+        _logger.LogInformation(
+            "AIPoweredSearch {SearchId} provider chain: {Providers}",
+            search.Id,
+            string.Join(" -> ", providers));
 
         for (var pass = 1; pass <= maxPasses; pass++)
         {
@@ -124,8 +136,9 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 if (await tryAbort(message, companiesInserted, contactsInserted, cancellationToken))
                     return (companiesInserted, contactsInserted);
 
-                var batch = await CheapSearchAsync(query, maxPerQuery, searchContext, cancellationToken);
+                var batch = await CheapSearchAsync(query, maxPerQuery, searchContext, providers, cancellationToken);
                 webCalls++;
+                webHits += batch.Count;
                 foreach (var hit in batch)
                     pendingResults.Enqueue(hit);
             }
@@ -144,12 +157,13 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                     continue;
 
                 var candidate = await _webScraper.ScrapeCompanyAsync(result, locationHint, cancellationToken);
-                var card = await SynthesizeLeadAsync(search, candidate, result, cancellationToken);
+                var card = await SynthesizeLeadAsync(search, candidate, result, cancellationToken)
+                    ?? HeuristicLead(candidate, result, domain);
                 if (card?.Company is null || string.IsNullOrWhiteSpace(card.Company.Name))
                     continue;
                 if (IsRejectedByFeedback(search, domain, card.Company.Name))
                     continue;
-                if (card.FitScore is < 0.35)
+                if (card.FitScore is < 0.25)
                     continue;
 
                 card.Company.Domain ??= domain;
@@ -201,13 +215,22 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         }
 
         _logger.LogInformation(
-            "AIPoweredSearch {SearchId} inserted {Companies} companies and {Contacts} contacts (target {Target}, webCalls {WebCalls}/{Budget})",
+            "AIPoweredSearch {SearchId} inserted {Companies} companies and {Contacts} contacts (target {Target}, webCalls {WebCalls}/{Budget}, webHits {WebHits})",
             search.Id,
             companiesInserted,
             contactsInserted,
             minTarget,
             webCalls,
-            webBudget);
+            webBudget,
+            webHits);
+
+        if (!isPretest && companiesInserted == 0)
+        {
+            throw new InvalidOperationException(
+                webHits == 0
+                    ? "AIPoweredSearch finished with 0 web hits. Check Bing/Google/SerpApi keys and OpenAI leadsphere-discovery deployment."
+                    : "AIPoweredSearch found web pages but inserted 0 companies after scrape/extract. Check OpenAI leadsphere-discovery responses and fit filters.");
+        }
 
         return (companiesInserted, contactsInserted);
     }
@@ -218,60 +241,136 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         return feedback?.RejectsCompany(domain, name) == true;
     }
 
+    private static SynthesizedLead HeuristicLead(CompanyCandidate candidate, WebSearchResult result, string domain)
+    {
+        var name = FirstNonEmpty(candidate.Name, result.Title, domain) ?? domain;
+        return new SynthesizedLead
+        {
+            Company = new AiCompanyData
+            {
+                Name = CleanCompanyName(name),
+                Website = candidate.Website ?? result.Url,
+                Domain = domain,
+                Industry = candidate.Industry,
+                Location = candidate.Location,
+                Address = candidate.Address,
+                Description = FirstNonEmpty(candidate.Description, result.Snippet)
+            },
+            Email = candidate.Emails.FirstOrDefault(),
+            Phone = candidate.Phones.FirstOrDefault(),
+            BuySignal = "Matched from web search / site scrape",
+            SourceUrl = result.Url,
+            FitScore = 0.55,
+            ConfidenceScore = 0.4,
+            AiSummary = FirstNonEmpty(result.Snippet, candidate.Description) ?? name
+        };
+    }
+
+    private static string CleanCompanyName(string name)
+    {
+        var cleaned = name.Trim();
+        var separators = new[] { " | ", " - ", " – ", " — " };
+        foreach (var sep in separators)
+        {
+            var idx = cleaned.IndexOf(sep, StringComparison.Ordinal);
+            if (idx > 2)
+                cleaned = cleaned[..idx].Trim();
+        }
+
+        return cleaned.Length > 120 ? cleaned[..120].Trim() : cleaned;
+    }
+
+    private static string? FirstNonEmpty(params string?[] values) =>
+        values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
+
     private async Task<IReadOnlyList<WebSearchResult>> CheapSearchAsync(
         string query,
         int maxResults,
         WebSearchContext context,
+        IReadOnlyList<string> providers,
         CancellationToken cancellationToken)
     {
-        var preferred = ResolveCheapProvider();
-        try
+        Exception? lastError = null;
+        foreach (var provider in providers)
         {
-            return await _webSearch.SearchAsync(
-                query,
-                maxResults,
-                context,
-                cancellationToken,
-                countAgainstBudget: false,
-                providerOverride: preferred);
-        }
-        catch (Exception ex)
-        {
-            var fallback = string.Equals(preferred, "bing", StringComparison.OrdinalIgnoreCase) ? "google" : "bing";
-            _logger.LogWarning(ex, "AIPoweredSearch provider {Provider} failed; trying {Fallback}", preferred, fallback);
             try
             {
-                return await _webSearch.SearchAsync(
+                var results = await _webSearch.SearchAsync(
                     query,
                     maxResults,
                     context,
                     cancellationToken,
                     countAgainstBudget: false,
-                    providerOverride: fallback);
+                    providerOverride: provider);
+                if (results.Count > 0)
+                    return results;
+
+                _logger.LogInformation(
+                    "AIPoweredSearch provider {Provider} returned 0 hits for query '{Query}'",
+                    provider,
+                    query);
             }
-            catch (Exception fallbackEx)
+            catch (Exception ex)
             {
-                _logger.LogWarning(fallbackEx, "AIPoweredSearch fallback provider {Fallback} failed", fallback);
-                return [];
+                lastError = ex;
+                _logger.LogWarning(ex, "AIPoweredSearch provider {Provider} failed for query '{Query}'", provider, query);
             }
         }
+
+        if (lastError is not null)
+        {
+            _logger.LogWarning(
+                lastError,
+                "AIPoweredSearch all providers failed for query '{Query}'",
+                query);
+        }
+
+        return [];
     }
 
-    private string ResolveCheapProvider()
+    private List<string> ResolveProviderChain()
     {
+        var chain = new List<string>();
         var preferred = string.IsNullOrWhiteSpace(_options.PreferredWebProvider)
             ? "bing"
             : _options.PreferredWebProvider.Trim().ToLowerInvariant();
 
-        if (preferred is "bing" && string.IsNullOrWhiteSpace(_webSearchOptions.Bing.ApiKey))
-            return "google";
-        if (preferred is "google"
-            && (string.IsNullOrWhiteSpace(_webSearchOptions.Google.ApiKey)
-                || string.IsNullOrWhiteSpace(_webSearchOptions.Google.SearchEngineId)))
-            return "bing";
-        if (preferred is "serpapi")
-            return string.IsNullOrWhiteSpace(_webSearchOptions.Bing.ApiKey) ? "google" : "bing";
-        return preferred;
+        void Add(string provider)
+        {
+            if (chain.Contains(provider, StringComparer.OrdinalIgnoreCase))
+                return;
+            if (provider is "bing" && string.IsNullOrWhiteSpace(_webSearchOptions.Bing.ApiKey))
+                return;
+            if (provider is "google"
+                && (string.IsNullOrWhiteSpace(_webSearchOptions.Google.ApiKey)
+                    || string.IsNullOrWhiteSpace(_webSearchOptions.Google.SearchEngineId)))
+                return;
+            if (provider is "serpapi" && string.IsNullOrWhiteSpace(_webSearchOptions.SerpApi.ApiKey))
+                return;
+            chain.Add(provider);
+        }
+
+        // Prefer cheap providers first; SerpAPI is last-resort so AIPowered still works in existing LeadSphere envs.
+        if (preferred is "google")
+        {
+            Add("google");
+            Add("bing");
+            Add("serpapi");
+        }
+        else if (preferred is "serpapi")
+        {
+            Add("serpapi");
+            Add("bing");
+            Add("google");
+        }
+        else
+        {
+            Add("bing");
+            Add("google");
+            Add("serpapi");
+        }
+
+        return chain;
     }
 
     private async Task<ResearchPlan> PlanAsync(SearchRecord search, int maxQueries, CancellationToken cancellationToken)
