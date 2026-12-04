@@ -83,7 +83,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         var usedQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pendingResults = new Queue<WebSearchResult>();
         var emptyEnrichment = new CompanyEnrichmentData();
-        var providers = ResolveProviderChain();
+        var providers = ResolveProviderChain(); // mutated at runtime to drop/promote providers
         if (providers.Count == 0)
         {
             throw new InvalidOperationException(
@@ -141,74 +141,34 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 webHits += batch.Count;
                 foreach (var hit in batch)
                     pendingResults.Enqueue(hit);
-            }
 
-            while (pendingResults.Count > 0 && companiesInserted < maxCompanies)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (await tryAbort(message, companiesInserted, contactsInserted, cancellationToken))
-                    return (companiesInserted, contactsInserted);
-
-                var result = pendingResults.Dequeue();
-                var domain = DomainNormalizer.ExtractDomain(result.Url);
-                if (string.IsNullOrWhiteSpace(domain) || !seenDomains.Add(domain))
-                    continue;
-                if (await _companies.ExistsByDomainAsync(message.OrgId, domain, cancellationToken))
-                    continue;
-
-                var candidate = await _webScraper.ScrapeCompanyAsync(result, locationHint, cancellationToken);
-                var card = await SynthesizeLeadAsync(search, candidate, result, cancellationToken)
-                    ?? HeuristicLead(candidate, result, domain);
-                if (card?.Company is null || string.IsNullOrWhiteSpace(card.Company.Name))
-                    continue;
-                if (IsRejectedByFeedback(search, domain, card.Company.Name))
-                    continue;
-                if (card.FitScore is < 0.25)
-                    continue;
-
-                card.Company.Domain ??= domain;
-                card.Company.Website ??= candidate.Website ?? result.Url;
-
-                var companyId = await _companies.InsertAsync(
-                    message.OrgId,
-                    message.SearchId,
-                    card.Company,
-                    new AiExtractionResult
-                    {
-                        Company = card.Company,
-                        Contacts = [],
-                        FitScore = card.FitScore,
-                        ConfidenceScore = card.ConfidenceScore,
-                        AiSummary = card.AiSummary
-                    },
+                // Insert as we go so the UI shows companies during a long run (do not wait for all queries).
+                (companiesInserted, contactsInserted) = await ProcessPendingAsync(
+                    message,
+                    search,
+                    locationHint,
+                    pendingResults,
+                    seenDomains,
                     emptyEnrichment,
+                    companiesInserted,
+                    contactsInserted,
+                    maxCompanies,
+                    tryAbort,
                     cancellationToken);
-                companiesInserted++;
-
-                if (!string.IsNullOrWhiteSpace(card.Email) || !string.IsNullOrWhiteSpace(card.Phone))
-                {
-                    var contact = new AiContactData
-                    {
-                        FullName = card.Company.Name,
-                        FirstName = card.Company.Name,
-                        Email = card.Email,
-                        Phone = card.Phone,
-                        JobTitle = "Company contact",
-                        AiSummary = card.BuySignal
-                    };
-                    var inserted = await _contacts.InsertAsync(
-                        message.OrgId,
-                        message.SearchId,
-                        companyId,
-                        contact,
-                        emailValidation: null,
-                        locationHint,
-                        companyLinkedInUrl: null,
-                        cancellationToken);
-                    if (inserted)
-                        contactsInserted++;
-                }
             }
+
+            (companiesInserted, contactsInserted) = await ProcessPendingAsync(
+                message,
+                search,
+                locationHint,
+                pendingResults,
+                seenDomains,
+                emptyEnrichment,
+                companiesInserted,
+                contactsInserted,
+                maxCompanies,
+                tryAbort,
+                cancellationToken);
 
             if (companiesInserted >= minTarget || webCalls >= webBudget)
                 break;
@@ -230,6 +190,89 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 webHits == 0
                     ? "AIPoweredSearch finished with 0 web hits. Check Bing/Google/SerpApi keys and OpenAI leadsphere-discovery deployment."
                     : "AIPoweredSearch found web pages but inserted 0 companies after scrape/extract. Check OpenAI leadsphere-discovery responses and fit filters.");
+        }
+
+        return (companiesInserted, contactsInserted);
+    }
+
+    private async Task<(int CompaniesInserted, int ContactsInserted)> ProcessPendingAsync(
+        DiscoveryJobMessage message,
+        SearchRecord search,
+        string? locationHint,
+        Queue<WebSearchResult> pendingResults,
+        HashSet<string> seenDomains,
+        CompanyEnrichmentData emptyEnrichment,
+        int companiesInserted,
+        int contactsInserted,
+        int maxCompanies,
+        Func<DiscoveryJobMessage, int, int, CancellationToken, Task<bool>> tryAbort,
+        CancellationToken cancellationToken)
+    {
+        while (pendingResults.Count > 0 && companiesInserted < maxCompanies)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (await tryAbort(message, companiesInserted, contactsInserted, cancellationToken))
+                return (companiesInserted, contactsInserted);
+
+            var result = pendingResults.Dequeue();
+            var domain = DomainNormalizer.ExtractDomain(result.Url);
+            if (string.IsNullOrWhiteSpace(domain) || !seenDomains.Add(domain))
+                continue;
+            if (await _companies.ExistsByDomainAsync(message.OrgId, domain, cancellationToken))
+                continue;
+
+            var candidate = await _webScraper.ScrapeCompanyAsync(result, locationHint, cancellationToken);
+            var card = await SynthesizeLeadAsync(search, candidate, result, cancellationToken)
+                ?? HeuristicLead(candidate, result, domain);
+            if (card?.Company is null || string.IsNullOrWhiteSpace(card.Company.Name))
+                continue;
+            if (IsRejectedByFeedback(search, domain, card.Company.Name))
+                continue;
+            if (card.FitScore is < 0.25)
+                continue;
+
+            card.Company.Domain ??= domain;
+            card.Company.Website ??= candidate.Website ?? result.Url;
+
+            var companyId = await _companies.InsertAsync(
+                message.OrgId,
+                message.SearchId,
+                card.Company,
+                new AiExtractionResult
+                {
+                    Company = card.Company,
+                    Contacts = [],
+                    FitScore = card.FitScore,
+                    ConfidenceScore = card.ConfidenceScore,
+                    AiSummary = card.AiSummary
+                },
+                emptyEnrichment,
+                cancellationToken);
+            companiesInserted++;
+
+            if (!string.IsNullOrWhiteSpace(card.Email) || !string.IsNullOrWhiteSpace(card.Phone))
+            {
+                var contact = new AiContactData
+                {
+                    FullName = card.Company.Name,
+                    FirstName = card.Company.Name,
+                    Email = card.Email,
+                    Phone = card.Phone,
+                    JobTitle = "Company contact",
+                    AiSummary = card.BuySignal
+                };
+                var inserted = await _contacts.InsertAsync(
+                    message.OrgId,
+                    message.SearchId,
+                    companyId,
+                    contact,
+                    emailValidation: null,
+                    locationHint,
+                    companyLinkedInUrl: null,
+                    cancellationToken);
+                if (inserted)
+                    contactsInserted++;
+            }
         }
 
         return (companiesInserted, contactsInserted);
@@ -287,12 +330,13 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         string query,
         int maxResults,
         WebSearchContext context,
-        IReadOnlyList<string> providers,
+        List<string> providers,
         CancellationToken cancellationToken)
     {
         Exception? lastError = null;
-        foreach (var provider in providers)
+        for (var i = 0; i < providers.Count; i++)
         {
+            var provider = providers[i];
             try
             {
                 var results = await _webSearch.SearchAsync(
@@ -303,7 +347,17 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                     countAgainstBudget: false,
                     providerOverride: provider);
                 if (results.Count > 0)
+                {
+                    // Stick with the provider that works for the rest of this job.
+                    if (i > 0)
+                    {
+                        providers.RemoveAt(i);
+                        providers.Insert(0, provider);
+                        _logger.LogInformation("AIPoweredSearch promoting working provider {Provider}", provider);
+                    }
+
                     return results;
+                }
 
                 _logger.LogInformation(
                     "AIPoweredSearch provider {Provider} returned 0 hits for query '{Query}'",
@@ -314,6 +368,9 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             {
                 lastError = ex;
                 _logger.LogWarning(ex, "AIPoweredSearch provider {Provider} failed for query '{Query}'", provider, query);
+                // Drop broken providers so later queries do not keep timing out on them.
+                providers.RemoveAt(i);
+                i--;
             }
         }
 
@@ -332,8 +389,9 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
     {
         var chain = new List<string>();
         var preferred = string.IsNullOrWhiteSpace(_options.PreferredWebProvider)
-            ? "bing"
-            : _options.PreferredWebProvider.Trim().ToLowerInvariant();
+            ? _webSearchOptions.Provider
+            : _options.PreferredWebProvider;
+        preferred = preferred.Trim().ToLowerInvariant();
 
         void Add(string provider)
         {
@@ -350,18 +408,18 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             chain.Add(provider);
         }
 
-        // Prefer cheap providers first; SerpAPI is last-resort so AIPowered still works in existing LeadSphere envs.
-        if (preferred is "google")
+        // Prefer the Function's configured provider first (dev already uses SerpApi).
+        if (preferred.Contains("serp", StringComparison.Ordinal))
         {
-            Add("google");
-            Add("bing");
             Add("serpapi");
+            Add("bing");
+            Add("google");
         }
-        else if (preferred is "serpapi")
+        else if (preferred.Contains("google", StringComparison.Ordinal))
         {
-            Add("serpapi");
-            Add("bing");
             Add("google");
+            Add("bing");
+            Add("serpapi");
         }
         else
         {
