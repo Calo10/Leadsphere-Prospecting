@@ -433,8 +433,9 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             }
 
             Goals:
-            - Maximize unique company website hits that match the ICP (aim for hundreds, up to ~500 companies).
+            - Maximize unique company website hits that match the ICP (target up to 500 companies across research passes).
             - Cover multiple angles: niches, buyer types, service lines, geographies, and synonyms.
+            - Always fill Max queries; thin query lists make it impossible to reach the company target.
 
             Query craft rules:
             - Write concrete Bing/Google-style queries that surface company websites.

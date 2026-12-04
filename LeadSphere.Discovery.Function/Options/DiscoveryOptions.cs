@@ -78,12 +78,13 @@ public sealed class AIPoweredSearchOptions
 
     public int MaxCompaniesPerSearch { get; set; } = 500;
     public int MinCompaniesTarget { get; set; } = 500;
-    public int MaxSearchQueries { get; set; } = 40;
+    /// <summary>Queries per research pass. Keep high enough that 500 companies is reachable across passes.</summary>
+    public int MaxSearchQueries { get; set; } = 100;
     public int MaxResultsPerSearchQuery { get; set; } = 10;
-    public int MaxWebSearchCallsPerSearch { get; set; } = 120;
-    public int MaxSegments { get; set; } = 6;
+    public int MaxWebSearchCallsPerSearch { get; set; } = 250;
+    public int MaxSegments { get; set; } = 8;
     /// <summary>Initial plan + expansion passes when under MinCompaniesTarget.</summary>
-    public int MaxResearchPasses { get; set; } = 5;
+    public int MaxResearchPasses { get; set; } = 10;
     /// <summary>Bing preferred; falls back to Google CSE. SerpAPI is never used in AIPowered mode.</summary>
     public string PreferredWebProvider { get; set; } = "Bing";
 }
