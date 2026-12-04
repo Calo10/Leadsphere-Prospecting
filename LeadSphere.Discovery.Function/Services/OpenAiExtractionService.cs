@@ -265,28 +265,21 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
             throw new InvalidOperationException("OpenAI:ApiKey is not configured.");
 
         var useAzure = string.Equals(_options.Provider, "Azure", StringComparison.OrdinalIgnoreCase);
-        object requestBody = useAzure
-            ? new
-            {
-                temperature = 0.1,
-                response_format = new { type = "json_object" },
-                messages = new object[]
-                {
-                    new { role = "system", content = systemPrompt },
-                    new { role = "user", content = userPrompt }
-                }
-            }
-            : new
-            {
-                model = _options.Model,
-                temperature = 0.1,
-                response_format = new { type = "json_object" },
-                messages = new object[]
-                {
-                    new { role = "system", content = systemPrompt },
-                    new { role = "user", content = userPrompt }
-                }
-            };
+
+        // Reasoning deployments (e.g. leadsphere-discovery) reject temperature / max_tokens.
+        var messages = new object[]
+        {
+            new { role = "system", content = systemPrompt },
+            new { role = "user", content = userPrompt }
+        };
+        var payload = new Dictionary<string, object?>
+        {
+            ["messages"] = messages,
+            ["response_format"] = new { type = "json_object" },
+            ["max_completion_tokens"] = 4000
+        };
+        if (!useAzure)
+            payload["model"] = _options.Model;
 
         var client = _httpClientFactory.CreateClient("OpenAI");
         using var request = new HttpRequestMessage(HttpMethod.Post, BuildChatCompletionsEndpoint(useAzure));
@@ -295,7 +288,7 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
         else
             request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_options.ApiKey}");
 
-        request.Content = new StringContent(JsonSerializer.Serialize(requestBody, JsonDefaults.Web), Encoding.UTF8, "application/json");
+        request.Content = new StringContent(JsonSerializer.Serialize(payload, JsonDefaults.Web), Encoding.UTF8, "application/json");
 
         using var response = await client.SendAsync(request, cancellationToken);
         if (!response.IsSuccessStatusCode)

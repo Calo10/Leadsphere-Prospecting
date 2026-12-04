@@ -376,10 +376,18 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             Phone = GetString(item, "phone", "Phone") ?? GetString(companyEl, "phone", "Phone"),
             BuySignal = GetString(item, "buySignal", "BuySignal"),
             SourceUrl = GetString(item, "sourceUrl", "SourceUrl") ?? GetString(companyEl, "website", "Website"),
-            FitScore = GetDouble(item, "fitScore", "FitScore") ?? 0.7,
-            ConfidenceScore = GetDouble(item, "confidenceScore", "ConfidenceScore") ?? 0.6,
+            FitScore = NormalizeScore(GetDouble(item, "fitScore", "FitScore") ?? 0.7),
+            ConfidenceScore = NormalizeScore(GetDouble(item, "confidenceScore", "ConfidenceScore") ?? 0.6),
             AiSummary = GetString(item, "aiSummary", "AiSummary")
         };
+    }
+
+    private static double NormalizeScore(double score)
+    {
+        // Model sometimes returns 0-100 instead of 0-1.
+        if (score > 1.0)
+            score /= 100.0;
+        return Math.Clamp(score, 0, 1);
     }
 
     private static bool TryGetArray(JsonElement root, out JsonElement array, params string[] names)
@@ -488,53 +496,24 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         CancellationToken cancellationToken)
     {
         var useAzure = string.Equals(_openAi.Provider, "Azure", StringComparison.OrdinalIgnoreCase);
-        object requestBody = useAzure
-            ? includeResponseFormat
-                ? new
-                {
-                    temperature = 0.4,
-                    max_tokens = 8000,
-                    response_format = new { type = "json_object" },
-                    messages = new object[]
-                    {
-                        new { role = "system", content = systemPrompt },
-                        new { role = "user", content = userPrompt }
-                    }
-                }
-                : new
-                {
-                    temperature = 0.4,
-                    max_tokens = 8000,
-                    messages = new object[]
-                    {
-                        new { role = "system", content = systemPrompt },
-                        new { role = "user", content = userPrompt }
-                    }
-                }
-            : includeResponseFormat
-                ? new
-                {
-                    model = _openAi.Model,
-                    temperature = 0.4,
-                    max_tokens = 8000,
-                    response_format = new { type = "json_object" },
-                    messages = new object[]
-                    {
-                        new { role = "system", content = systemPrompt },
-                        new { role = "user", content = userPrompt }
-                    }
-                }
-                : new
-                {
-                    model = _openAi.Model,
-                    temperature = 0.4,
-                    max_tokens = 8000,
-                    messages = new object[]
-                    {
-                        new { role = "system", content = systemPrompt },
-                        new { role = "user", content = userPrompt }
-                    }
-                };
+
+        // leadsphere-discovery (reasoning models) rejects temperature and max_tokens.
+        // Use max_completion_tokens and omit temperature.
+        var messages = new object[]
+        {
+            new { role = "system", content = systemPrompt },
+            new { role = "user", content = userPrompt }
+        };
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["messages"] = messages,
+            ["max_completion_tokens"] = 8000
+        };
+        if (!useAzure)
+            payload["model"] = _openAi.Model;
+        if (includeResponseFormat)
+            payload["response_format"] = new { type = "json_object" };
 
         var client = _httpClientFactory.CreateClient("OpenAI");
         using var request = new HttpRequestMessage(HttpMethod.Post, BuildChatCompletionsEndpoint(useAzure));
@@ -543,7 +522,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         else
             request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_openAi.ApiKey}");
 
-        request.Content = new StringContent(JsonSerializer.Serialize(requestBody, JsonDefaults.Web), Encoding.UTF8, "application/json");
+        request.Content = new StringContent(JsonSerializer.Serialize(payload, JsonDefaults.Web), Encoding.UTF8, "application/json");
 
         using var response = await client.SendAsync(request, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
