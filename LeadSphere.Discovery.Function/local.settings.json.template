@@ -35,9 +35,16 @@
     "OpenAI__Provider": "Azure",
     "OpenAI__ApiKey": "<azure-openai-api-key>",
     "OpenAI__Endpoint": "https://nexa-open-ai.openai.azure.com",
-    "OpenAI__Deployment": "whatsapp-bot",
+    "OpenAI__Deployment": "leadsphere-discovery",
     "OpenAI__ApiVersion": "2025-01-01-preview",
     "OpenAI__Model": "gpt-4o-mini",
-    "OpenAI__BaseUrl": "https://api.openai.com/v1/"
+    "OpenAI__BaseUrl": "https://api.openai.com/v1/",
+    "AIPoweredSearch__MaxCompaniesPerSearch": "500",
+    "AIPoweredSearch__MinCompaniesTarget": "500",
+    "AIPoweredSearch__MaxSearchQueries": "40",
+    "AIPoweredSearch__MaxResultsPerSearchQuery": "10",
+    "AIPoweredSearch__MaxWebSearchCallsPerSearch": "120",
+    "AIPoweredSearch__MaxResearchPasses": "5",
+    "AIPoweredSearch__PreferredWebProvider": "Bing"
   }
 }

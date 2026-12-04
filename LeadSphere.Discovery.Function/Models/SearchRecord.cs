@@ -14,6 +14,7 @@ public sealed class SearchRecord
     public string Status { get; set; } = string.Empty;
     public bool TargetCompanies { get; set; } = true;
     public bool TargetContacts { get; set; } = true;
+    public string? SearchMode { get; set; }
 
     public SearchCriteria? Criteria => string.IsNullOrWhiteSpace(CriteriaJson)
         ? null

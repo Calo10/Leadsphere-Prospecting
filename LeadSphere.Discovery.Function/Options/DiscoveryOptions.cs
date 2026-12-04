@@ -68,6 +68,22 @@ public sealed class OpenAiOptions
     public string Model { get; set; } = "gpt-4o-mini";
     public string BaseUrl { get; set; } = "https://api.openai.com/v1/";
     public string Endpoint { get; set; } = "https://nexa-open-ai.openai.azure.com";
-    public string Deployment { get; set; } = "whatsapp-bot";
+    public string Deployment { get; set; } = "leadsphere-discovery";
     public string ApiVersion { get; set; } = "2025-01-01-preview";
+}
+
+public sealed class AIPoweredSearchOptions
+{
+    public const string SectionName = "AIPoweredSearch";
+
+    public int MaxCompaniesPerSearch { get; set; } = 500;
+    public int MinCompaniesTarget { get; set; } = 500;
+    public int MaxSearchQueries { get; set; } = 40;
+    public int MaxResultsPerSearchQuery { get; set; } = 10;
+    public int MaxWebSearchCallsPerSearch { get; set; } = 120;
+    public int MaxSegments { get; set; } = 6;
+    /// <summary>Initial plan + expansion passes when under MinCompaniesTarget.</summary>
+    public int MaxResearchPasses { get; set; } = 5;
+    /// <summary>Bing preferred; falls back to Google CSE when Bing is not configured.</summary>
+    public string PreferredWebProvider { get; set; } = "Bing";
 }

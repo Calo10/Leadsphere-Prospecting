@@ -17,6 +17,7 @@ public sealed class WebScraperService : IWebScraperService
     private static readonly string[] PagePaths =
     [
         "", "/about", "/about-us", "/contact", "/contact-us", "/contacto",
+        "/privacy", "/privacy-policy", "/privacy-policy.html",
         "/locations", "/location", "/find-us", "/our-offices",
         "/team", "/our-team", "/leadership", "/management", "/executive-team", "/people"
     ];
