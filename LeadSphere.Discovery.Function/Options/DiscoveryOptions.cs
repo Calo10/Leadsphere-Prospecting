@@ -83,6 +83,8 @@ public sealed class AIPoweredSearchOptions
     public int MinCompaniesTarget { get; set; } = 500;
     /// <summary>Companies requested from the model per research batch (keep modest so JSON is not truncated).</summary>
     public int CompaniesPerBatch { get; set; } = 15;
-    /// <summary>Max model research batches (500 / 25 = 20).</summary>
-    public int MaxResearchBatches { get; set; } = 25;
+    /// <summary>Max model research batches (500 / 15 ≈ 34; keep headroom for duplicate skips).</summary>
+    public int MaxResearchBatches { get; set; } = 50;
+    /// <summary>Stop only after this many consecutive batches that insert nothing.</summary>
+    public int MaxStaleBatches { get; set; } = 6;
 }

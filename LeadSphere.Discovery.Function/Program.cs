@@ -61,7 +61,8 @@ var host = new HostBuilder()
 
         services.AddHttpClient("OpenAI", client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(90);
+            // Reasoning deployments (leadsphere-discovery) can take minutes per research batch.
+            client.Timeout = TimeSpan.FromMinutes(6);
         });
     })
     .Build();

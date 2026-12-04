@@ -42,6 +42,7 @@
     "AIPoweredSearch__MaxCompaniesPerSearch": "500",
     "AIPoweredSearch__MinCompaniesTarget": "500",
     "AIPoweredSearch__CompaniesPerBatch": "15",
-    "AIPoweredSearch__MaxResearchBatches": "40"
+    "AIPoweredSearch__MaxResearchBatches": "50",
+    "AIPoweredSearch__MaxStaleBatches": "6"
   }
 }
