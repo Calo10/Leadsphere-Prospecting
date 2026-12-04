@@ -14,28 +14,15 @@ namespace LeadSphere.Discovery.Function.Tests;
 public class AiPoweredDiscoveryServiceTests
 {
     [Fact]
-    public async Task RunAsync_inserts_companies_and_company_contacts_via_cheap_search()
+    public async Task RunAsync_inserts_companies_from_model_batches_without_web_search()
     {
         var orgId = Guid.NewGuid();
         var searchId = Guid.NewGuid();
-        var jobId = Guid.NewGuid();
-
-        var webSearch = new FakeWebSearchService();
-        webSearch.ResultsByQuery["nearshore software company"] =
-        [
-            new WebSearchResult { Title = "Acme Soft", Url = "https://acme-soft.example/", Snippet = "Nearshore" },
-            new WebSearchResult { Title = "Beta Dev", Url = "https://beta-dev.example/", Snippet = "Staff aug" },
-            new WebSearchResult { Title = "Gamma Labs", Url = "https://gamma-labs.example/", Snippet = "Outsourcing" },
-        ];
-
         var companies = new FakeCompanyRepository();
         var contacts = new FakeContactRepository();
-        var scraper = new FakeWebScraperService();
-        var http = new FakeOpenAiHttpClientFactory();
+        var http = new FakeOpenAiHttpClientFactory(batchSize: 3);
 
         var service = new AiPoweredDiscoveryService(
-            webSearch,
-            scraper,
             companies,
             contacts,
             http,
@@ -51,44 +38,26 @@ public class AiPoweredDiscoveryServiceTests
             {
                 MaxCompaniesPerSearch = 500,
                 MinCompaniesTarget = 500,
-                MaxSearchQueries = 3,
-                MaxResultsPerSearchQuery = 5,
-                MaxWebSearchCallsPerSearch = 10,
-                MaxResearchPasses = 2,
-                PreferredWebProvider = "Bing"
-            }),
-            MsOptions.Create(new WebSearchOptions
-            {
-                Bing = new BingSearchOptions { ApiKey = "bing-key" },
-                SerpApi = new SerpApiOptions { ApiKey = "serp-key" }
+                CompaniesPerBatch = 3,
+                MaxResearchBatches = 3
             }),
             NullLogger<AiPoweredDiscoveryService>.Instance);
 
-        var search = new SearchRecord
-        {
-            Id = searchId,
-            OrgId = orgId,
-            Name = "Nearshore",
-            ProfileDescription = "Find nearshore software companies in LatAm that build SaaS products for US buyers.",
-            CriteriaJson = """{"industry":"Software","location":"Latin America"}""",
-            TargetCompanies = true,
-            TargetContacts = true,
-            SearchMode = "AIPoweredSearch",
-            Status = "running"
-        };
-
-        var message = new DiscoveryJobMessage
-        {
-            JobId = jobId,
-            SearchId = searchId,
-            OrgId = orgId,
-            IsPretest = false
-        };
-
         var (companiesInserted, contactsInserted) = await service.RunAsync(
-            message,
-            search,
-            new WebSearchContext { CountryCode = "us", Language = "en" },
+            new DiscoveryJobMessage { JobId = Guid.NewGuid(), SearchId = searchId, OrgId = orgId },
+            new SearchRecord
+            {
+                Id = searchId,
+                OrgId = orgId,
+                Name = "Nearshore",
+                ProfileDescription = "Find nearshore software companies in LatAm that build SaaS products for US buyers.",
+                CriteriaJson = """{"industry":"Software","location":"Latin America"}""",
+                TargetCompanies = true,
+                TargetContacts = true,
+                SearchMode = "AIPoweredSearch",
+                Status = "running"
+            },
+            new WebSearchContext(),
             "Latin America",
             isPretest: false,
             tryAbort: (_, _, _, _) => Task.FromResult(false),
@@ -97,59 +66,52 @@ public class AiPoweredDiscoveryServiceTests
         companiesInserted.Should().BeGreaterThanOrEqualTo(3);
         contactsInserted.Should().BeGreaterThanOrEqualTo(3);
         companies.Inserted.Should().HaveCountGreaterThanOrEqualTo(3);
-        contacts.Inserted.Should().HaveCountGreaterThanOrEqualTo(3);
-        contacts.Inserted.Should().OnlyContain(c =>
-            !string.IsNullOrWhiteSpace(c.Email) || !string.IsNullOrWhiteSpace(c.Phone));
-        webSearch.ProviderOverrides.Should().Contain("bing");
-        webSearch.ProviderOverrides.Should().NotContain(p =>
-            string.Equals(p, "serpapi", StringComparison.OrdinalIgnoreCase));
-        // plan + synthesize + at least one expansion plan because inserted < MinCompaniesTarget
-        http.RequestCount.Should().BeGreaterThan(4);
-        webSearch.Calls.Should().BeGreaterThan(1);
+        http.RequestCount.Should().BeGreaterThanOrEqualTo(1);
     }
 
-    private sealed class FakeWebSearchService : IWebSearchService
+    [Fact]
+    public async Task RunAsync_fails_when_model_returns_no_companies()
     {
-        public Dictionary<string, IReadOnlyList<WebSearchResult>> ResultsByQuery { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public List<string?> ProviderOverrides { get; } = [];
-        public int Calls { get; private set; }
-
-        public Task<IReadOnlyList<WebSearchResult>> SearchAsync(
-            string query,
-            int maxResults,
-            WebSearchContext? context,
-            CancellationToken cancellationToken,
-            bool countAgainstBudget = true,
-            string? providerOverride = null)
-        {
-            Calls++;
-            ProviderOverrides.Add(providerOverride);
-            if (ResultsByQuery.TryGetValue(query, out var exact))
-                return Task.FromResult(exact);
-
-            // Match any planned query by returning the first seeded batch.
-            var first = ResultsByQuery.Values.FirstOrDefault() ?? [];
-            return Task.FromResult(first);
-        }
-    }
-
-    private sealed class FakeWebScraperService : IWebScraperService
-    {
-        public Task<CompanyCandidate> ScrapeCompanyAsync(
-            WebSearchResult searchResult,
-            string? locationHint,
-            CancellationToken cancellationToken)
-        {
-            var domain = new Uri(searchResult.Url).Host.Replace("www.", "", StringComparison.OrdinalIgnoreCase);
-            return Task.FromResult(new CompanyCandidate
+        var http = new FakeOpenAiHttpClientFactory(batchSize: 0);
+        var service = new AiPoweredDiscoveryService(
+            new FakeCompanyRepository(),
+            new FakeContactRepository(),
+            http,
+            MsOptions.Create(new OpenAiOptions
             {
-                Name = searchResult.Title,
-                Website = searchResult.Url,
-                Domain = domain,
-                SourceUrl = searchResult.Url,
-                RawText = $"{searchResult.Title} is a nearshore software company. Contact info@{domain} or +1 555 0100. Privacy policy and about us."
-            });
-        }
+                Provider = "OpenAI",
+                ApiKey = "test-key",
+                BaseUrl = "https://openai.test/v1/"
+            }),
+            MsOptions.Create(new AIPoweredSearchOptions
+            {
+                MaxCompaniesPerSearch = 50,
+                MinCompaniesTarget = 50,
+                CompaniesPerBatch = 10,
+                MaxResearchBatches = 2
+            }),
+            NullLogger<AiPoweredDiscoveryService>.Instance);
+
+        var act = () => service.RunAsync(
+            new DiscoveryJobMessage { JobId = Guid.NewGuid(), SearchId = Guid.NewGuid(), OrgId = Guid.NewGuid() },
+            new SearchRecord
+            {
+                Id = Guid.NewGuid(),
+                OrgId = Guid.NewGuid(),
+                Name = "t",
+                ProfileDescription = "Find nearshore software companies for US buyers now.",
+                TargetCompanies = true,
+                SearchMode = "AIPoweredSearch",
+                Status = "running"
+            },
+            new WebSearchContext(),
+            null,
+            isPretest: false,
+            tryAbort: (_, _, _, _) => Task.FromResult(false),
+            CancellationToken.None);
+
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*0 companies*leadsphere-discovery*");
     }
 
     private sealed class FakeCompanyRepository : ICompanyRepository
@@ -202,33 +164,42 @@ public class AiPoweredDiscoveryServiceTests
 
     private sealed class FakeOpenAiHttpClientFactory : IHttpClientFactory
     {
+        private readonly int _batchSize;
         private int _requestCount;
+        private int _companySeq;
         public int RequestCount => _requestCount;
+
+        public FakeOpenAiHttpClientFactory(int batchSize) => _batchSize = batchSize;
 
         public HttpClient CreateClient(string name)
         {
             var handler = new StubHandler(() =>
             {
-                var n = Interlocked.Increment(ref _requestCount);
-                if (n == 1)
+                Interlocked.Increment(ref _requestCount);
+                var companies = new List<object>();
+                for (var i = 0; i < _batchSize; i++)
                 {
-                    return JsonSerializer.Serialize(new
+                    var n = Interlocked.Increment(ref _companySeq);
+                    companies.Add(new
                     {
-                        choices = new[]
+                        company = new
                         {
-                            new
-                            {
-                                message = new
-                                {
-                                    content = """
-                                    {
-                                      "segments": ["Nearshore SaaS", "Staff aug"],
-                                      "queries": ["nearshore software company"]
-                                    }
-                                    """
-                                }
-                            }
-                        }
+                            name = $"Lead Co {n}",
+                            website = $"https://lead-{n}.example",
+                            domain = $"lead-{n}.example",
+                            industry = "Software",
+                            location = "Bogotá, Colombia",
+                            address = (string?)null,
+                            description = "Nearshore software",
+                            employeeCount = 40
+                        },
+                        email = $"info@lead-{n}.example",
+                        phone = $"+1 555 01{n:00}",
+                        buySignal = "Matches ICP",
+                        sourceUrl = $"https://lead-{n}.example",
+                        fitScore = 0.9,
+                        confidenceScore = 0.7,
+                        aiSummary = "Nearshore software company"
                     });
                 }
 
@@ -240,27 +211,7 @@ public class AiPoweredDiscoveryServiceTests
                         {
                             message = new
                             {
-                                content = $$"""
-                                {
-                                  "company": {
-                                    "name": "Lead Co {{n}}",
-                                    "website": "https://lead-{{n}}.example",
-                                    "domain": "lead-{{n}}.example",
-                                    "industry": "Software",
-                                    "location": "Bogotá, Colombia",
-                                    "address": "Calle 1",
-                                    "description": "Nearshore software",
-                                    "employeeCount": 40
-                                  },
-                                  "email": "info@lead-{{n}}.example",
-                                  "phone": "+1 555 01{{n:00}}",
-                                  "buySignal": "Matches ICP",
-                                  "sourceUrl": "https://lead-{{n}}.example",
-                                  "fitScore": 0.9,
-                                  "confidenceScore": 0.8,
-                                  "aiSummary": "Nearshore software company"
-                                }
-                                """
+                                content = JsonSerializer.Serialize(new { companies })
                             }
                         }
                     }
@@ -273,18 +224,16 @@ public class AiPoweredDiscoveryServiceTests
         private sealed class StubHandler : HttpMessageHandler
         {
             private readonly Func<string> _body;
-
             public StubHandler(Func<string> body) => _body = body;
 
             protected override Task<HttpResponseMessage> SendAsync(
                 HttpRequestMessage request,
                 CancellationToken cancellationToken)
             {
-                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(_body(), Encoding.UTF8, "application/json")
-                };
-                return Task.FromResult(response);
+                });
             }
         }
     }
