@@ -114,10 +114,21 @@ public sealed class SignalEvaluationService : ISignalEvaluationService
             return;
         }
 
+        // Trusted billing scope: the organization of the persisted signal. Every paid provider query of this evaluation is metered
+        // against that organization's internal data budget (see ProviderMeter); one exhausted organization never affects another.
+        using var billingScope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Begin(job.OrgId, job.Id, "signal", null);
         var liveNews = await _intelligence.CollectAsync(
             current.CompanyName ?? string.Empty,
             current.Location,
             cancellationToken);
+        if (LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current?.Denied is { } denied)
+        {
+            // Billing restriction: no snapshot or events from incomplete data (no false "news disappeared" changes), configuration and
+            // history kept, the next evaluation happens at the normal cadence (no retry loop) and resumes automatically once allowed.
+            _logger.LogWarning("Signal {SignalId} of org {OrgId} not evaluated: billing restriction {Code}", job.Id, job.OrgId, denied.Code);
+            await _signals.MarkEvaluatedAsync(job.OrgId, job.Id, SignalStatuses.Active, now, cancellationToken);
+            return;
+        }
         current.NewsItems = MergeNews(liveNews, current.NewsItems);
         current.NewsCount = current.NewsItems.Count;
 

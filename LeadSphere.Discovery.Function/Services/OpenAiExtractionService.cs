@@ -282,6 +282,8 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
             ["response_format"] = new { type = "json_object" },
             ["max_completion_tokens"] = 4000
         };
+        if (_options.ReasoningEffortFor(operation) is { } effort)
+            payload["reasoning_effort"] = effort;
         if (!useAzure)
             payload["model"] = _options.Model;
 

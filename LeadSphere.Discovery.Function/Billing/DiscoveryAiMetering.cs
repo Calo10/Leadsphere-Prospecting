@@ -56,6 +56,30 @@ public sealed class DiscoveryBillingScope
     /// <summary>Set after the first refusal: later calls of the same job fail immediately, without asking Nexa again.</summary>
     public BillingDenial? Denied { get; set; }
 
+    /// <summary>Enforced search depth (companies analyzed by the whole logical search); null = no commercial limit.</summary>
+    public int? MaxCompanies { get; set; }
+
+    /// <summary>Companies already analyzed by this logical search (durable across redeliveries: loaded from the job row).</summary>
+    public int AnalyzedCompanies { get; set; }
+
+    /// <summary>Enforced stored-prospect capacity (checked atomically on every insert); null = no commercial limit.</summary>
+    public long? ProspectLimit { get; set; }
+
+    /// <summary>Extra web-search calls granted to this job on top of the technical per-search budget (candidate pages needed for the depth).</summary>
+    public int ExtraWebSearchCalls { get; set; }
+
+    /// <summary>True once an insert was refused because the stored-prospect capacity is full (reported as a billing restriction).</summary>
+    public bool CapacityReached { get; private set; }
+
+    public void MarkCapacityReached() => CapacityReached = true;
+
+    /// <summary>True once the commercial search depth has been fully used.</summary>
+    public bool DepthReached => MaxCompanies is { } max && AnalyzedCompanies >= max;
+
+    /// <summary>Remaining depth for this job, combining the commercial limit with the technical maximum of the pipeline.</summary>
+    public int RemainingDepth(int technicalMax) =>
+        Math.Max(0, (MaxCompanies is { } max ? Math.Min(max, technicalMax) : technicalMax) - AnalyzedCompanies);
+
     private DiscoveryBillingScope(Guid orgId, Guid jobId, string origin, string? agentId)
     {
         OrgId = orgId;

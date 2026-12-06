@@ -27,6 +27,15 @@ public sealed class DiscoveryOptions
     public double MinCompanyFitScore { get; set; } = 0.45;
     public double MinContactFitScore { get; set; } = 0.45;
     public int PretestMaxResults { get; set; } = 3;
+
+    /// <summary>
+    /// Enforced search depth only: raw candidates fetched per company of depth (dedupe and the relevance filter drop part of them; both are
+    /// free and never consume depth). 1.5 = 150 raw candidates for a depth of 100. Estimated, to be tuned with measured yields.
+    /// </summary>
+    public double DepthCandidateOverfetch { get; set; } = 1.5;
+
+    /// <summary>Enforced search depth only: maximum result pages (10 results, one billed provider search each) per query.</summary>
+    public int MaxResultPagesPerQuery { get; set; } = 5;
 }
 
 public sealed class WebSearchOptions
@@ -70,6 +79,23 @@ public sealed class OpenAiOptions
     public string Endpoint { get; set; } = "https://nexa-open-ai.openai.azure.com";
     public string Deployment { get; set; } = "leadsphere-discovery";
     public string ApiVersion { get; set; } = "2025-01-01-preview";
+
+    /// <summary>
+    /// Reasoning effort per operation for reasoning models (gpt-5 family): minimal | low | medium | high. Key = operation
+    /// (<c>extract</c>, <c>ai_research</c>, … or <c>*</c> as fallback). Absent/empty = the deployment's default (medium), i.e. no parameter is
+    /// sent. Never applied blindly: each operation is set only after the quality benchmark in docs/billing (Phase 6.1) accepted it.
+    /// </summary>
+    public Dictionary<string, string> ReasoningEffort { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> AllowedEfforts = new(StringComparer.OrdinalIgnoreCase) { "minimal", "low", "medium", "high" };
+
+    /// <summary>Configured effort for <paramref name="operation"/> (unknown values are ignored, never sent to the provider).</summary>
+    public string? ReasoningEffortFor(string operation)
+    {
+        var value = ReasoningEffort.TryGetValue(operation, out var v) && !string.IsNullOrWhiteSpace(v) ? v
+            : ReasoningEffort.TryGetValue("*", out var d) ? d : null;
+        return value is not null && AllowedEfforts.Contains(value.Trim()) ? value.Trim().ToLowerInvariant() : null;
+    }
 }
 
 /// <summary>

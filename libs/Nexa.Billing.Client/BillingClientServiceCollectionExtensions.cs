@@ -20,6 +20,8 @@ public static class BillingClientServiceCollectionExtensions
             // Per-attempt timeouts are applied by the client; this is only the outer safety net.
             http.Timeout = TimeSpan.FromSeconds(Math.Clamp(o.TimeoutSeconds, 1, 60) * (Math.Clamp(o.MaxRetries, 0, 5) + 2));
         });
+        // 1.2: the same typed client also serves provider metering, trials and typed credits.
+        services.TryAddTransient<IBillingExtrasClient>(sp => (IBillingExtrasClient)sp.GetRequiredService<IBillingClient>());
         services.TryAddSingleton<IBillingCache, MemoryBillingCache>();
         services.TryAddSingleton<IBillingContext>(sp => new BillingContextFactory(
             sp.GetRequiredService<IOptionsMonitor<BillingClientOptions>>(), sp.GetService<ICorrelationIdAccessor>()));

@@ -8,7 +8,7 @@ using Microsoft.Extensions.Options;
 namespace Nexa.Billing.Client;
 
 /// <summary>HTTP implementation of <see cref="IBillingClient"/>. Register as a typed HttpClient (see <see cref="BillingClientServiceCollectionExtensions"/>).</summary>
-public sealed class NexaBillingClient : IBillingClient
+public sealed class NexaBillingClient : IBillingClient, IBillingExtrasClient
 {
     public const string ServiceKeyHeader = "X-Nexa-Service-Key";
     public const string CorrelationHeader = "X-Correlation-Id";
@@ -129,6 +129,66 @@ public sealed class NexaBillingClient : IBillingClient
     public async Task<CreditBalance> GetCreditsAsync(BillingCallContext ctx, CancellationToken ct = default)
     {
         using var doc = await SendJsonAsync(ctx, "credits", HttpMethod.Get, $"{Base(ctx)}/credits", null, null, retriable: true, ct);
+        return doc!.RootElement.Deserialize<CreditBalance>(BillingJson.Options)!;
+    }
+
+    // ------------------------------------------------------------------ 1.2: providers, trials, typed credits
+    public async Task<ProviderReserveResult> ReserveProviderAsync(BillingCallContext ctx, string provider, string operation, long units, string? executionId,
+        string idempotencyKey, CancellationToken ct = default)
+    {
+        RequireIdempotencyKey(idempotencyKey);
+        try
+        {
+            using var doc = await SendJsonAsync(ctx, "provider_reserve", HttpMethod.Post, $"{Base(ctx)}/providers/reserve",
+                new NexaBillingClientExtras.ProviderReserveBody(provider, operation, units, executionId, null), idempotencyKey, retriable: true, ct);
+            return new ProviderReserveResult(true, doc!.RootElement.Deserialize<ProviderReservation>(BillingJson.Options), null);
+        }
+        catch (BillingServiceException ex) when (ex.StatusCode is 402 or 403)
+        {
+            BillingTelemetry.ReservationFailure(ctx.Product, "data_providers.budget.monthly");
+            return new ProviderReserveResult(false, null, ex.ErrorCode ?? "provider_budget_exceeded");
+        }
+    }
+
+    public async Task<ProviderSettlement> ConfirmProviderAsync(BillingCallContext ctx, Guid reservationId, long units, CancellationToken ct = default)
+    {
+        using var doc = await SendJsonAsync(ctx, "provider_confirm", HttpMethod.Post, $"{Base(ctx)}/providers/reservations/{reservationId}/confirm",
+            new { units }, null, retriable: true, ct);
+        return doc!.RootElement.Deserialize<ProviderSettlement>(BillingJson.Options)!;
+    }
+
+    public async Task<ProviderSettlement> ReleaseProviderAsync(BillingCallContext ctx, Guid reservationId, CancellationToken ct = default)
+    {
+        using var doc = await SendJsonAsync(ctx, "provider_release", HttpMethod.Post, $"{Base(ctx)}/providers/reservations/{reservationId}/release",
+            new { }, null, retriable: true, ct);
+        return doc!.RootElement.Deserialize<ProviderSettlement>(BillingJson.Options)!;
+    }
+
+    public async Task<ProviderSettlement> RecordProviderUsageAsync(BillingCallContext ctx, string provider, string operation, long units, string? executionId,
+        string idempotencyKey, CancellationToken ct = default)
+    {
+        RequireIdempotencyKey(idempotencyKey);
+        using var doc = await SendJsonAsync(ctx, "provider_usage", HttpMethod.Post, $"{Base(ctx)}/providers/usage",
+            new NexaBillingClientExtras.ProviderRecordBody(provider, operation, units, executionId), idempotencyKey, retriable: true, ct);
+        return doc!.RootElement.Deserialize<ProviderSettlement>(BillingJson.Options)!;
+    }
+
+    public async Task<TrialState> GetTrialAsync(BillingCallContext ctx, CancellationToken ct = default)
+    {
+        using var doc = await SendJsonAsync(ctx, "trial_get", HttpMethod.Get, $"{Base(ctx)}/trial", null, null, retriable: true, ct);
+        return doc!.RootElement.Deserialize<TrialState>(BillingJson.Options)!;
+    }
+
+    public async Task<TrialStartResponse> StartTrialAsync(BillingCallContext ctx, Guid userId, CancellationToken ct = default)
+    {
+        // Idempotent server side (one trial per organization): safe to retry.
+        using var doc = await SendJsonAsync(ctx, "trial_start", HttpMethod.Post, $"{Base(ctx)}/trial", new { userId }, null, retriable: true, ct);
+        return doc!.RootElement.Deserialize<TrialStartResponse>(BillingJson.Options)!;
+    }
+
+    public async Task<CreditBalance> GetCreditsAsync(BillingCallContext ctx, string creditType, CancellationToken ct = default)
+    {
+        using var doc = await SendJsonAsync(ctx, "credits", HttpMethod.Get, $"{Base(ctx)}/credits?type={Uri.EscapeDataString(creditType)}", null, null, retriable: true, ct);
         return doc!.RootElement.Deserialize<CreditBalance>(BillingJson.Options)!;
     }
 

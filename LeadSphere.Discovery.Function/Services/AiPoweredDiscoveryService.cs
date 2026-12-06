@@ -41,9 +41,11 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         IOptions<OpenAiOptions> openAi,
         IOptions<AIPoweredSearchOptions> options,
         ILogger<AiPoweredDiscoveryService> logger,
-        LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? meter = null)
+        LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? meter = null,
+        IDiscoveryJobRepository? jobs = null)
     {
         _meter = meter;
+        _jobs = jobs;
         _companies = companies;
         _contacts = contacts;
         _httpClientFactory = httpClientFactory;
@@ -53,6 +55,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
     }
 
     private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? _meter;
+    private readonly IDiscoveryJobRepository? _jobs;
 
     public async Task<(int CompaniesInserted, int ContactsInserted)> RunAsync(
         DiscoveryJobMessage message,
@@ -83,6 +86,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         var emptyEnrichment = new CompanyEnrichmentData();
         var staleBatches = 0;
         var maxStale = Math.Max(3, _options.MaxStaleBatches);
+        var capacityReached = false;
 
         _logger.LogInformation(
             "AIPoweredSearch {SearchId} model-only research: target {Target}, batchSize {BatchSize}, maxBatches {MaxBatches}",
@@ -99,6 +103,17 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
             var remaining = maxCompanies - companiesInserted;
             var askFor = Math.Min(batchSize, remaining);
+            // Search depth (Enforced): companies analyzed by the whole logical search, redeliveries included. Never exceeded by a batch.
+            var scope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current;
+            if (scope?.MaxCompanies is not null)
+            {
+                askFor = Math.Min(askFor, scope.RemainingDepth(int.MaxValue));
+                if (askFor <= 0)
+                {
+                    _logger.LogInformation("AIPoweredSearch {SearchId} reached the search depth of the plan ({Depth} companies analyzed)", search.Id, scope.MaxCompanies);
+                    break;
+                }
+            }
             List<SynthesizedLead> leads;
             try
             {
@@ -138,6 +153,14 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 companiesInserted,
                 minTarget);
 
+            if (scope is not null)
+            {
+                // Everything the model returned was analyzed (paid), whether or not it is stored; never more than what was asked for.
+                if (leads.Count > askFor) leads = leads.Take(askFor).ToList();
+                scope.AnalyzedCompanies += leads.Count;
+                await PersistAnalyzedAsync(message, scope, cancellationToken);
+            }
+
             var insertedThisBatch = 0;
             foreach (var lead in leads)
             {
@@ -173,7 +196,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
                 lead.Company.Website ??= lead.SourceUrl;
 
-                var companyId = await _companies.InsertAsync(
+                var storedId = await _companies.InsertWithinCapacityAsync(
                     message.OrgId,
                     message.SearchId,
                     lead.Company,
@@ -186,7 +209,14 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                         AiSummary = lead.AiSummary
                     },
                     emptyEnrichment,
+                    scope?.ProspectLimit,
                     cancellationToken);
+                if (storedId is not { } companyId)
+                {
+                    // Stored-prospect capacity full (checked atomically): stop before any further paid research.
+                    capacityReached = true;
+                    break;
+                }
                 companiesInserted++;
                 insertedThisBatch++;
 
@@ -213,6 +243,13 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                     if (inserted)
                         contactsInserted++;
                 }
+            }
+
+            if (capacityReached)
+            {
+                _logger.LogInformation("AIPoweredSearch {SearchId} stopped: stored-prospect capacity reached", search.Id);
+                LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current?.MarkCapacityReached();
+                break;
             }
 
             if (insertedThisBatch == 0)
@@ -250,6 +287,13 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         }
 
         return (companiesInserted, contactsInserted);
+    }
+
+    private async Task PersistAnalyzedAsync(DiscoveryJobMessage message, LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope scope, CancellationToken ct)
+    {
+        if (_jobs is null) return;
+        try { await _jobs.SetCompaniesAnalyzedAsync(message.OrgId, message.JobId, scope.AnalyzedCompanies, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogWarning(ex, "Could not persist analyzed-company counter of job {JobId}", message.JobId); }
     }
 
     private async Task<List<SynthesizedLead>> ResearchBatchAsync(
@@ -555,6 +599,8 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             ["messages"] = messages,
             ["max_completion_tokens"] = 8000
         };
+        if (_openAi.ReasoningEffortFor("ai_research") is { } effort)
+            payload["reasoning_effort"] = effort;
         if (!useAzure)
             payload["model"] = _openAi.Model;
         if (includeResponseFormat)

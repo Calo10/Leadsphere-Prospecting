@@ -26,7 +26,8 @@ public static class BillingErrorCodes
         "feature_disabled" or "unknown_feature" => FeatureUnavailable,
         "limit_exceeded" when featureType == FeatureTypes.Capacity => CapacityExceeded,
         "limit_exceeded" or "insufficient_balance" or "ai_budget_exceeded" when featureKey.StartsWith("ai.tokens", StringComparison.OrdinalIgnoreCase) => AiTokensExhausted,
-        "limit_exceeded" or "insufficient_balance" or "ai_budget_exceeded" => UsageLimitExceeded,
+        "limit_exceeded" or "insufficient_balance" or "ai_budget_exceeded" or "provider_budget_exceeded" => UsageLimitExceeded,
+        "provider_pricing_missing" => FeatureUnavailable,
         _ => FeatureUnavailable,
     };
 

@@ -26,6 +26,8 @@ var host = new HostBuilder()
         Nexa.Billing.Client.BillingClientServiceCollectionExtensions.AddNexaBillingClient(services, context.Configuration);
         services.AddSingleton<LeadSphere.Discovery.Function.Billing.IAiMeterStore, LeadSphere.Discovery.Function.Billing.SqlAiMeterStore>();
         services.AddScoped<LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter, LeadSphere.Discovery.Function.Billing.DiscoveryAiMeter>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IProviderMeter, LeadSphere.Discovery.Function.Billing.ProviderMeter>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IDiscoveryLimits, LeadSphere.Discovery.Function.Billing.DiscoveryLimits>();
 
         services.AddScoped<ISearchRepository, SearchRepository>();
         services.AddScoped<IDiscoveryJobRepository, DiscoveryJobRepository>();
