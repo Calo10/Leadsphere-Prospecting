@@ -119,6 +119,7 @@ public sealed class SignalEvaluationService : ISignalEvaluationService
             if (!LeadSphere.Discovery.Function.Billing.MonitoringPolicy.IsDue(job.LastEvaluationDate, interval, now))
             {
                 _logger.LogDebug("Signal {SignalId} not due: last evaluated {Last}, interval {Interval}", job.Id, job.LastEvaluationDate, interval);
+                await _signals.RestoreActiveIfCollectingAsync(job.OrgId, job.Id, cancellationToken);
                 return;
             }
         }
