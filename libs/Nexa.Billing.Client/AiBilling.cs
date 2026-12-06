@@ -50,6 +50,21 @@ public sealed class CreditBalance
     public decimal Reserved { get; init; }
     public decimal Available { get; init; }
     public DateTimeOffset? NextExpiry { get; init; }
+    /// <summary>1.2: purchased grants (own organization only), consumed earliest expiry first.</summary>
+    public IReadOnlyList<CreditGrantInfo> Grants { get; init; } = Array.Empty<CreditGrantInfo>();
+}
+
+public sealed class CreditGrantInfo
+{
+    public Guid Id { get; init; }
+    public string CreditType { get; init; } = "";
+    public string? Source { get; init; }
+    public decimal OriginalAmount { get; init; }
+    public decimal RemainingAmount { get; init; }
+    public decimal ReservedAmount { get; init; }
+    public string Status { get; init; } = "";
+    public DateTimeOffset GrantedAt { get; init; }
+    public DateTimeOffset? ExpiresAt { get; init; }
 }
 
 internal sealed class AiReserveResponse
