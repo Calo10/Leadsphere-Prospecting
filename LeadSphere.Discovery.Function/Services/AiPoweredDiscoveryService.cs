@@ -40,8 +40,10 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         IHttpClientFactory httpClientFactory,
         IOptions<OpenAiOptions> openAi,
         IOptions<AIPoweredSearchOptions> options,
-        ILogger<AiPoweredDiscoveryService> logger)
+        ILogger<AiPoweredDiscoveryService> logger,
+        LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? meter = null)
     {
+        _meter = meter;
         _companies = companies;
         _contacts = contacts;
         _httpClientFactory = httpClientFactory;
@@ -49,6 +51,8 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         _options = options.Value;
         _logger = logger;
     }
+
+    private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? _meter;
 
     public async Task<(int CompaniesInserted, int ContactsInserted)> RunAsync(
         DiscoveryJobMessage message,
@@ -565,13 +569,21 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
         request.Content = new StringContent(JsonSerializer.Serialize(payload, JsonDefaults.Web), Encoding.UTF8, "application/json");
 
-        using var response = await client.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
+        async Task<(int Status, string Body)> Send(CancellationToken token)
+        {
+            using var response = await client.SendAsync(request, token);
+            return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(token));
+        }
+
+        // Billing: every research batch is reserved and confirmed with the provider-reported usage (pass-through when disabled).
+        var (status, body) = _meter is null
+            ? await Send(cancellationToken)
+            : await _meter.InvokeAsync("ai_research", _openAi.Deployment, systemPrompt, userPrompt, 8000, Send, cancellationToken);
+        if (status is < 200 or >= 300)
         {
             _logger.LogError(
                 "AIPowered OpenAI request failed with status {StatusCode}: {Body}",
-                (int)response.StatusCode,
+                status,
                 body.Length > 1500 ? body[..1500] : body);
             return null;
         }

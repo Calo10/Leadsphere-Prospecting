@@ -18,6 +18,15 @@ var host = new HostBuilder()
 
         services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
 
+        // Nexa Billing (Phase 6): AI metering of discovery. Mode = BillingEnforcement:Mode (default Disabled: no billing calls).
+        services.Configure<LeadSphere.Discovery.Function.Billing.DiscoveryBillingOptions>(
+            context.Configuration.GetSection(LeadSphere.Discovery.Function.Billing.DiscoveryBillingOptions.SectionName));
+        services.Configure<LeadSphere.Discovery.Function.Billing.DiscoveryMeteringOptions>(
+            context.Configuration.GetSection(LeadSphere.Discovery.Function.Billing.DiscoveryMeteringOptions.SectionName));
+        Nexa.Billing.Client.BillingClientServiceCollectionExtensions.AddNexaBillingClient(services, context.Configuration);
+        services.AddSingleton<LeadSphere.Discovery.Function.Billing.IAiMeterStore, LeadSphere.Discovery.Function.Billing.SqlAiMeterStore>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter, LeadSphere.Discovery.Function.Billing.DiscoveryAiMeter>();
+
         services.AddScoped<ISearchRepository, SearchRepository>();
         services.AddScoped<IDiscoveryJobRepository, DiscoveryJobRepository>();
         services.AddScoped<ICompanyRepository, CompanyRepository>();

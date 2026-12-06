@@ -22,6 +22,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Product-agnostic Nexa Billing client, vendored from Nexthire-Api libs/Nexa.Billing.Client (see ../libs/Nexa.Billing.Client/VERSION). -->
+    <ProjectReference Include="..\libs\Nexa.Billing.Client\Nexa.Billing.Client.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Update="host.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>

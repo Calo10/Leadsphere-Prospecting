@@ -85,6 +85,10 @@ public sealed class DiscoveryService : IDiscoveryService
         var companiesInserted = 0;
         var contactsInserted = 0;
 
+        // Billing scope: the organization is the one of the persisted job (verified above), never taken from the message alone.
+        using var billingScope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Begin(
+            message.OrgId, message.JobId, message.IsPretest ? "pretest" : "run", null);
+
         if (await TryAbortIfCancelledAsync(message, companiesInserted, contactsInserted, cancellationToken))
             return;
 
