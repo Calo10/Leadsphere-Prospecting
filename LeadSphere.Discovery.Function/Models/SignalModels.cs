@@ -7,6 +7,7 @@ public sealed class SignalDueJob
     public Guid CompanyId { get; set; }
     public string Status { get; set; } = string.Empty;
     public DateTimeOffset EndDate { get; set; }
+    public DateTimeOffset? LastEvaluationDate { get; set; }
 }
 
 public sealed class SignalSnapshotRecord

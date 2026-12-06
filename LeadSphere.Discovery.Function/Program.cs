@@ -35,6 +35,7 @@ var host = new HostBuilder()
         services.AddScoped<IContactRepository, ContactRepository>();
         services.AddScoped<ISignalRepository, SignalRepository>();
         services.AddScoped<ISignalIntelligenceCollector, SignalIntelligenceCollector>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IMonitoringPolicy, LeadSphere.Discovery.Function.Billing.MonitoringPolicy>();
         services.AddScoped<ISignalEvaluationService, SignalEvaluationService>();
 
         services.AddScoped<ILocationResolutionService, LocationResolutionService>();

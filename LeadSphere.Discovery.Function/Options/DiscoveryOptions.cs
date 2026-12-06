@@ -113,4 +113,6 @@ public sealed class AIPoweredSearchOptions
     public int MaxResearchBatches { get; set; } = 50;
     /// <summary>Stop only after this many consecutive batches that insert nothing.</summary>
     public int MaxStaleBatches { get; set; } = 6;
+    /// <summary>Extra research calls allowed per search to recover truncated, unparseable, failed or empty batches (one per batch at most).</summary>
+    public int MaxRecoveryCalls { get; set; } = 6;
 }

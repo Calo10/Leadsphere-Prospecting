@@ -37,7 +37,8 @@ public sealed class SignalRepository : ISignalRepository
                 org_id AS OrgId,
                 company_id AS CompanyId,
                 status AS Status,
-                end_date AS EndDate
+                end_date AS EndDate,
+                last_evaluation_date AS LastEvaluationDate
             FROM ls_signals
             WHERE status IN (@Active, @Collecting)
               AND (end_date <= @Now OR last_evaluation_date IS NULL OR last_evaluation_date <= @StaleBefore)
@@ -64,7 +65,8 @@ public sealed class SignalRepository : ISignalRepository
                 org_id AS OrgId,
                 company_id AS CompanyId,
                 status AS Status,
-                end_date AS EndDate
+                end_date AS EndDate,
+                last_evaluation_date AS LastEvaluationDate
             FROM ls_signals
             WHERE org_id = @OrgId AND id = @SignalId;";
 

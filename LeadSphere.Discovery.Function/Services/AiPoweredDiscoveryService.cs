@@ -86,6 +86,9 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         var emptyEnrichment = new CompanyEnrichmentData();
         var staleBatches = 0;
         var maxStale = Math.Max(3, _options.MaxStaleBatches);
+        var recoveries = 0;
+        var maxRecoveries = Math.Max(0, _options.MaxRecoveryCalls);
+        var lastOutcome = ResearchOutcome.Ok;
         var capacityReached = false;
 
         _logger.LogInformation(
@@ -117,7 +120,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             List<SynthesizedLead> leads;
             try
             {
-                leads = await ResearchBatchAsync(
+                var (first, outcome) = await ResearchBatchAsync(
                     search,
                     askFor,
                     seenDomains,
@@ -126,6 +129,22 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                     minTarget,
                     batch,
                     cancellationToken);
+                leads = first;
+                // Bounded recovery (Phase 6.2): at most ONE extra call per batch and at most MaxRecoveryCalls per search. Every call is
+                // metered with its real tokens; the customer's search unit is never charged again; depth and capacity still apply.
+                if (outcome != ResearchOutcome.Ok && recoveries < maxRecoveries && !isPretest)
+                {
+                    recoveries++;
+                    var retryAsk = outcome == ResearchOutcome.Truncated ? Math.Max(5, askFor / 2) : askFor;
+                    var retryAngle = outcome == ResearchOutcome.GenuineEmpty
+                        ? "No special angle: any further companies that match the ICP and are not excluded."
+                        : null;
+                    _logger.LogInformation("AIPoweredSearch {SearchId} batch {Batch}: {Outcome}; recovery {Used}/{Max} (ask {Ask})",
+                        search.Id, batch, outcome, recoveries, maxRecoveries, retryAsk);
+                    (leads, outcome) = await ResearchBatchAsync(search, retryAsk, seenDomains, seenNames, companiesInserted, minTarget, batch,
+                        cancellationToken, retryAngle);
+                }
+                lastOutcome = outcome;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -274,11 +293,13 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         }
 
         _logger.LogInformation(
-            "AIPoweredSearch {SearchId} finished model-only research: {Companies} companies, {Contacts} contacts (target {Target})",
+            "AIPoweredSearch {SearchId} finished model-only research: {Companies} companies, {Contacts} contacts (target {Target}); recoveries {Recoveries}, last outcome {Outcome}",
             search.Id,
             companiesInserted,
             contactsInserted,
-            minTarget);
+            minTarget,
+            recoveries,
+            lastOutcome);
 
         if (!isPretest && companiesInserted == 0)
         {
@@ -296,7 +317,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogWarning(ex, "Could not persist analyzed-company counter of job {JobId}", message.JobId); }
     }
 
-    private async Task<List<SynthesizedLead>> ResearchBatchAsync(
+    private async Task<(List<SynthesizedLead> Leads, ResearchOutcome Outcome)> ResearchBatchAsync(
         SearchRecord search,
         int askFor,
         IReadOnlyCollection<string> seenDomains,
@@ -304,7 +325,8 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         int inserted,
         int target,
         int batchNumber,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? angleOverride = null)
     {
         var systemPrompt = """
             You are LeadSphere's B2B research agent (same job as a senior SDR researcher).
@@ -338,11 +360,13 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             - Omit phone/address when unsure. Do not invent them.
             - Never repeat excluded names/domains. Every company in this batch MUST be new.
             - Honor geo/industry constraints.
-            - Return as many companies as requested in this batch.
+            - Return up to the number of companies requested. A partial batch is fine: return the ones you are confident about.
+            - The batch angle is a preference, not a filter: if it yields few companies, fill the batch with other companies that match the ICP.
+            - Return an empty list only when you know of no further matching companies that are not excluded.
             - Diversify: different countries/cities, niches, company sizes, and service lines across batches.
             """;
 
-        var angle = batchNumber switch
+        var angle = angleOverride ?? batchNumber switch
         {
             1 => "Focus on well-known / mid-market providers first.",
             2 => "Focus on smaller boutique / specialized firms not in the exclude list.",
@@ -389,19 +413,45 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 userPrompt.AppendLine($"- {domain}");
         }
 
-        var content = await CompleteJsonAsync(systemPrompt, userPrompt.ToString(), cancellationToken);
-        if (string.IsNullOrWhiteSpace(content))
-            return [];
-
-        var leads = ParseResearchBatch(content);
-        if (leads.Count == 0)
+        var (content, finish) = await CompleteJsonAsync(systemPrompt, userPrompt.ToString(), cancellationToken);
+        var leads = string.IsNullOrWhiteSpace(content) ? [] : ParseResearchBatch(content);
+        var outcome = ClassifyResearch(content, finish, leads.Count);
+        if (outcome != ResearchOutcome.Ok)
         {
             _logger.LogWarning(
-                "AIPowered research batch parsed 0 companies. Raw content preview: {Preview}",
-                content.Length > 500 ? content[..500] : content);
+                "AIPowered research batch {Batch}: {Outcome} (finish {Finish}). Raw content preview: {Preview}",
+                batchNumber, outcome, finish,
+                content is null ? "(none)" : content.Length > 300 ? content[..300] : content);
         }
 
-        return leads.Take(askFor).ToList();
+        return (leads.Take(askFor).ToList(), outcome);
+    }
+
+    /// <summary>Outcome of one research call: what came back, so failures are never mistaken for "no matching companies".</summary>
+    public enum ResearchOutcome { Ok, GenuineEmpty, Truncated, ParseFailed, CallFailed }
+
+    /// <summary>
+    /// Classifies a research response. <c>finish_reason=length</c> = truncated (output budget spent, usually by reasoning); no content =
+    /// call failed; content without a parseable company list = parse failure; a well-formed empty list = the model knows no further matches.
+    /// </summary>
+    public static ResearchOutcome ClassifyResearch(string? content, string? finishReason, int parsedCompanies)
+    {
+        if (parsedCompanies > 0) return ResearchOutcome.Ok;
+        if (string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase)) return ResearchOutcome.Truncated;
+        if (string.IsNullOrWhiteSpace(content)) return ResearchOutcome.CallFailed;
+        return IsEmptyCompanyList(content) ? ResearchOutcome.GenuineEmpty : ResearchOutcome.ParseFailed;
+    }
+
+    private static bool IsEmptyCompanyList(string content)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(StripCodeFence(content));
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Array) return root.GetArrayLength() == 0;
+            return root.ValueKind == JsonValueKind.Object && TryGetArray(root, out var a, "companies", "Companies", "leads", "results", "items") && a.GetArrayLength() == 0;
+        }
+        catch (JsonException) { return false; }
     }
 
     private static List<SynthesizedLead> ParseResearchBatch(string content)
@@ -564,21 +614,23 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
     private static string? FirstNonEmpty(params string?[] values) =>
         values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
 
-    private async Task<string?> CompleteJsonAsync(string systemPrompt, string userPrompt, CancellationToken cancellationToken)
+    private async Task<(string? Content, string? Finish)> CompleteJsonAsync(string systemPrompt, string userPrompt, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(_openAi.ApiKey))
             throw new InvalidOperationException("OpenAI:ApiKey is not configured.");
 
-        var content = await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: true, cancellationToken);
-        if (content is not null)
-            return content;
+        var first = await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: true, cancellationToken);
+        if (first.Status != 400)
+            return (first.Content, first.Finish);
 
-        // Some Azure deployments reject response_format; retry without it.
-        _logger.LogWarning("AIPowered OpenAI request with response_format failed; retrying without it");
-        return await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: false, cancellationToken);
+        // Only a 400 can mean "this deployment rejects response_format": retry once without it. Throttling (429) and server errors are
+        // NOT repeated here (that used to pay for a second identical call); the batch recovery policy decides.
+        _logger.LogWarning("AIPowered OpenAI request with response_format was rejected (400); retrying without it");
+        var second = await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: false, cancellationToken);
+        return (second.Content, second.Finish);
     }
 
-    private async Task<string?> SendChatAsync(
+    private async Task<(string? Content, string? Finish, int Status)> SendChatAsync(
         string systemPrompt,
         string userPrompt,
         bool includeResponseFormat,
@@ -631,15 +683,14 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 "AIPowered OpenAI request failed with status {StatusCode}: {Body}",
                 status,
                 body.Length > 1500 ? body[..1500] : body);
-            return null;
+            return (null, null, status);
         }
 
         using var document = JsonDocument.Parse(body);
-        return document.RootElement
-            .GetProperty("choices")[0]
-            .GetProperty("message")
-            .GetProperty("content")
-            .GetString();
+        var choice = document.RootElement.GetProperty("choices")[0];
+        var finish = choice.TryGetProperty("finish_reason", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null;
+        var text = choice.GetProperty("message").TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+        return (text, finish, status);
     }
 
     private Uri BuildChatCompletionsEndpoint(bool useAzure)

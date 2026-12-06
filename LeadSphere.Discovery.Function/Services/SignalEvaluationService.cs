@@ -31,13 +31,17 @@ public sealed class SignalEvaluationService : ISignalEvaluationService
         ISignalRepository signals,
         ISignalIntelligenceCollector intelligence,
         IOptions<SignalEvaluationOptions> options,
-        ILogger<SignalEvaluationService> logger)
+        ILogger<SignalEvaluationService> logger,
+        LeadSphere.Discovery.Function.Billing.IMonitoringPolicy? monitoring = null)
     {
+        _monitoring = monitoring;
         _signals = signals;
         _intelligence = intelligence;
         _options = options.Value;
         _logger = logger;
     }
+
+    private readonly LeadSphere.Discovery.Function.Billing.IMonitoringPolicy? _monitoring;
 
     public async Task EvaluateDueAsync(CancellationToken cancellationToken)
     {
@@ -105,6 +109,18 @@ public sealed class SignalEvaluationService : ISignalEvaluationService
             }, now, cancellationToken);
             await _signals.MarkEvaluatedAsync(job.OrgId, job.Id, SignalStatuses.Expired, now, cancellationToken);
             return;
+        }
+
+        // Plan monitoring frequency (Nexa `signals.interval_days.min`, weekly by default): applies to the timer, the queue and manual
+        // renewals alike. Not due → no provider call and no state change (the monitor stays active and runs in its next window).
+        if (_monitoring is not null)
+        {
+            var interval = await _monitoring.MinIntervalAsync(job.OrgId, cancellationToken);
+            if (!LeadSphere.Discovery.Function.Billing.MonitoringPolicy.IsDue(job.LastEvaluationDate, interval, now))
+            {
+                _logger.LogDebug("Signal {SignalId} not due: last evaluated {Last}, interval {Interval}", job.Id, job.LastEvaluationDate, interval);
+                return;
+            }
         }
 
         var current = await _signals.CollectCompanySnapshotAsync(job.OrgId, job.CompanyId, cancellationToken);
