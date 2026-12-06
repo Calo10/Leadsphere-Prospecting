@@ -360,9 +360,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             - Omit phone/address when unsure. Do not invent them.
             - Never repeat excluded names/domains. Every company in this batch MUST be new.
             - Honor geo/industry constraints.
-            - Return up to the number of companies requested. A partial batch is fine: return the ones you are confident about.
-            - The batch angle is a preference, not a filter: if it yields few companies, fill the batch with other companies that match the ICP.
-            - Return an empty list only when you know of no further matching companies that are not excluded.
+            - Return as many companies as requested in this batch.
             - Diversify: different countries/cities, niches, company sizes, and service lines across batches.
             """;
 
