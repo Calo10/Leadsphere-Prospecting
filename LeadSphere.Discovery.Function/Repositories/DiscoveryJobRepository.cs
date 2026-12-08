@@ -8,6 +8,11 @@ public interface IDiscoveryJobRepository
     Task<bool> ExistsAsync(Guid orgId, Guid jobId, Guid searchId, CancellationToken cancellationToken);
     Task UpdateStatusAsync(Guid orgId, Guid jobId, string status, string? errorMessage, DateTimeOffset? startedAt, DateTimeOffset? completedAt, CancellationToken cancellationToken);
     Task UpdateCountersAsync(Guid orgId, Guid jobId, int companiesFound, int contactsFound, CancellationToken cancellationToken);
+
+    /// <summary>Companies analyzed so far by this logical search (durable across Service Bus redeliveries). 0 when unknown.</summary>
+    Task<int> GetCompaniesAnalyzedAsync(Guid orgId, Guid jobId, CancellationToken cancellationToken) => Task.FromResult(0);
+
+    Task SetCompaniesAnalyzedAsync(Guid orgId, Guid jobId, int analyzed, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 public sealed class DiscoveryJobRepository : IDiscoveryJobRepository
@@ -57,6 +62,26 @@ public sealed class DiscoveryJobRepository : IDiscoveryJobRepository
         }, cancellationToken: cancellationToken);
 
         await connection.ExecuteAsync(command);
+    }
+
+    // ls_discovery_jobs.companies_analyzed is added by Leadsphere-Api (additive startup schema). Older schema: the counter is skipped.
+    private const string AnalyzedGuard = "IF COL_LENGTH(N'dbo.ls_discovery_jobs', N'companies_analyzed') IS NOT NULL ";
+
+    public async Task<int> GetCompaniesAnalyzedAsync(Guid orgId, Guid jobId, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        return await connection.ExecuteScalarAsync<int?>(new CommandDefinition(
+            AnalyzedGuard + "EXEC sp_executesql N'SELECT ISNULL(companies_analyzed, 0) FROM ls_discovery_jobs WHERE org_id = @o AND id = @j', N'@o UNIQUEIDENTIFIER, @j UNIQUEIDENTIFIER', @o = @OrgId, @j = @JobId",
+            new { OrgId = orgId, JobId = jobId }, cancellationToken: cancellationToken)) ?? 0;
+    }
+
+    public async Task SetCompaniesAnalyzedAsync(Guid orgId, Guid jobId, int analyzed, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        // Monotonic: a slower duplicate delivery can never lower the counter.
+        await connection.ExecuteAsync(new CommandDefinition(
+            AnalyzedGuard + "EXEC sp_executesql N'UPDATE ls_discovery_jobs SET companies_analyzed = @a WHERE org_id = @o AND id = @j AND ISNULL(companies_analyzed, 0) < @a', N'@o UNIQUEIDENTIFIER, @j UNIQUEIDENTIFIER, @a INT', @o = @OrgId, @j = @JobId, @a = @A",
+            new { OrgId = orgId, JobId = jobId, A = analyzed }, cancellationToken: cancellationToken));
     }
 
     public async Task UpdateCountersAsync(Guid orgId, Guid jobId, int companiesFound, int contactsFound, CancellationToken cancellationToken)

@@ -31,6 +31,7 @@ public sealed class DiscoveryService : IDiscoveryService
     private readonly ILocationResolutionService _locations;
     private readonly DiscoveryOptions _options;
     private readonly ILogger<DiscoveryService> _logger;
+    private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryLimits? _limits;
 
     public DiscoveryService(
         IDiscoveryJobRepository discoveryJobs,
@@ -48,8 +49,10 @@ public sealed class DiscoveryService : IDiscoveryService
         IAiPoweredDiscoveryService aiPowered,
         ILocationResolutionService locations,
         IOptions<DiscoveryOptions> options,
-        ILogger<DiscoveryService> logger)
+        ILogger<DiscoveryService> logger,
+        LeadSphere.Discovery.Function.Billing.IDiscoveryLimits? limits = null)
     {
+        _limits = limits;
         _discoveryJobs = discoveryJobs;
         _searches = searches;
         _companies = companies;
@@ -68,6 +71,9 @@ public sealed class DiscoveryService : IDiscoveryService
         _logger = logger;
     }
 
+    /// <summary>Prefix of the job error stored when billing stopped the search (Leadsphere-Api maps it to the standard restriction).</summary>
+    public const string BillingRestrictedPrefix = "billing_restricted:";
+
     public async Task ProcessJobAsync(DiscoveryJobMessage message, CancellationToken cancellationToken)
     {
         var startedAt = DateTimeOffset.UtcNow;
@@ -85,8 +91,24 @@ public sealed class DiscoveryService : IDiscoveryService
         var companiesInserted = 0;
         var contactsInserted = 0;
 
+        // Billing scope: the organization is the one of the persisted job (verified above), never taken from the message alone.
+        using var billingScope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Begin(
+            message.OrgId, message.JobId, message.IsPretest ? "pretest" : "run", null);
+
         if (await TryAbortIfCancelledAsync(message, companiesInserted, contactsInserted, cancellationToken))
             return;
+
+        // Commercial limits of the whole logical search (Nexa entitlements; organization of the persisted job). A redelivered message
+        // resumes from the durable analyzed-company counter, so retries can never analyze more than the plan's search depth.
+        var scope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current!;
+        scope.AnalyzedCompanies = await _discoveryJobs.GetCompaniesAnalyzedAsync(message.OrgId, message.JobId, cancellationToken);
+        if (_limits is not null && await _limits.ApplyAsync(message.OrgId, cancellationToken) is { } refused)
+        {
+            // Nothing paid has happened: no provider, scraping or model call. Not retried (a redelivery would be refused again).
+            _logger.LogWarning("Discovery job {JobId} not started: billing restriction {Code}", message.JobId, refused.Code);
+            await FinishJobAsync(message, failed: true, $"{BillingRestrictedPrefix}{refused.Code}", 0, 0, cancellationToken);
+            return;
+        }
 
         await _discoveryJobs.UpdateStatusAsync(message.OrgId, message.JobId, JobStatuses.Running, null, startedAt, null, cancellationToken);
         await _searches.UpdateStatusAsync(
@@ -173,20 +195,47 @@ public sealed class DiscoveryService : IDiscoveryService
                 message.SearchId,
                 string.Join(" | ", queries));
 
-            var allResults = new List<WebSearchResult>();
-            foreach (var query in queries)
+            // Enforced search depth: fetch enough candidate pages to be able to analyze the plan's depth (bounded; each page = one billed search).
+            var pages = 1;
+            var candidateTarget = 0;
+            if (!message.IsPretest && scope.MaxCompanies is { } depth && queries.Count > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (await TryAbortIfCancelledAsync(message, companiesInserted, contactsInserted, cancellationToken))
-                    return;
-
-                var results = await _webSearch.SearchAsync(
-                    query,
-                    maxSerpResults,
-                    searchContext,
-                    cancellationToken);
-                allResults.AddRange(results);
+                maxResults = Math.Max(maxResults, scope.RemainingDepth(int.MaxValue));
+                candidateTarget = (int)Math.Ceiling(scope.RemainingDepth(int.MaxValue) * Math.Max(1.0, _options.DepthCandidateOverfetch));
+                pages = Math.Clamp((int)Math.Ceiling(candidateTarget / (double)(queries.Count * 10)), 1, Math.Max(1, _options.MaxResultPagesPerQuery));
+                scope.ExtraWebSearchCalls = Math.Max(0, queries.Count * pages - queries.Count);
             }
+
+            var allResults = new List<WebSearchResult>();
+            for (var page = 0; page < pages; page++)
+            {
+                foreach (var query in queries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (await TryAbortIfCancelledAsync(message, companiesInserted, contactsInserted, cancellationToken))
+                        return;
+
+                    var pageContext = page == 0 ? searchContext : new WebSearchContext
+                    {
+                        Location = searchContext.Location,
+                        CountryCode = searchContext.CountryCode,
+                        Language = searchContext.Language,
+                        Start = page * 10,
+                    };
+                    var results = await _webSearch.SearchAsync(
+                        query,
+                        maxSerpResults,
+                        pageContext,
+                        cancellationToken);
+                    allResults.AddRange(results);
+                }
+                // Stop paging as soon as there are enough distinct candidates (no paid page beyond what the depth needs).
+                if (candidateTarget > 0 && DomainNormalizer.DeduplicateByDomain(allResults).Count >= candidateTarget)
+                    break;
+            }
+
+            if (scope.Denied is { } refusedSearch)
+                throw new Nexa.Billing.Client.BillingDeniedException(refusedSearch);
 
             var uniqueResults = DomainNormalizer.DeduplicateByDomain(allResults);
             var relevantResults = SearchResultRelevanceFilter.FilterAndRank(search, uniqueResults, _options.MinIndustryRelevanceScore)
@@ -202,6 +251,9 @@ public sealed class DiscoveryService : IDiscoveryService
             foreach (var result in relevantResults)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                // A refusal swallowed by an enrichment helper still ends the job here (no further paid work for this organization).
+                if (scope.Denied is { } refusedMidway)
+                    throw new Nexa.Billing.Client.BillingDeniedException(refusedMidway);
                 if (await TryAbortIfCancelledAsync(message, companiesInserted, contactsInserted, cancellationToken))
                     return;
 
@@ -223,6 +275,16 @@ public sealed class DiscoveryService : IDiscoveryService
                     _logger.LogDebug("Skipping duplicate domain {Domain} for org {OrgId}", domain, message.OrgId);
                     continue;
                 }
+
+                // Search depth: a company counts as analyzed once paid research starts on it (scraping, enrichment, model extraction).
+                // Duplicates and feedback rejections above are free and never consume depth.
+                if (scope.DepthReached)
+                {
+                    _logger.LogInformation("Search {SearchId} reached the search depth of the plan ({Depth} companies analyzed)", message.SearchId, scope.MaxCompanies);
+                    break;
+                }
+                scope.AnalyzedCompanies++;
+                await _discoveryJobs.SetCompaniesAnalyzedAsync(message.OrgId, message.JobId, scope.AnalyzedCompanies, cancellationToken);
 
                 var candidate = await _webScraper.ScrapeCompanyAsync(result, locationHint, cancellationToken);
                 var enrichment = await _enrichment.EnrichAsync(candidate, cancellationToken);
@@ -335,13 +397,21 @@ public sealed class DiscoveryService : IDiscoveryService
                 validationByEmail = emailValidations.ToDictionary(v => v.Email, StringComparer.OrdinalIgnoreCase);
                 }
 
-                var companyId = await _companies.InsertAsync(
+                var storedId = await _companies.InsertWithinCapacityAsync(
                     message.OrgId,
                     message.SearchId,
                     extraction.Company,
                     extraction,
                     enrichment,
+                    scope.ProspectLimit,
                     cancellationToken);
+                if (storedId is not { } companyId)
+                {
+                    // Capacity full (atomic check under the shared application lock): stop before any further paid research.
+                    _logger.LogInformation("Search {SearchId} stopped: stored-prospect capacity reached", message.SearchId);
+                    scope.MarkCapacityReached();
+                    break;
+                }
                 companiesInserted++;
 
                 var contactCount = 0;
@@ -431,6 +501,13 @@ public sealed class DiscoveryService : IDiscoveryService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (Nexa.Billing.Client.BillingDeniedException denied)
+        {
+            // Billing restriction (tokens, provider budget, access): stop new paid work, keep what was saved, never retry in a loop.
+            _logger.LogWarning("Discovery job {JobId} stopped by billing restriction {Code} after {Companies} companies", message.JobId, denied.Code, companiesInserted);
+            var partial = companiesInserted > 0 || contactsInserted > 0;
+            await FinishJobAsync(message, failed: !partial, partial ? null : $"{BillingRestrictedPrefix}{denied.Code}", companiesInserted, contactsInserted, cancellationToken);
         }
         catch (Exception ex)
         {

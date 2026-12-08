@@ -18,12 +18,24 @@ var host = new HostBuilder()
 
         services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
 
+        // Nexa Billing (Phase 6): AI metering of discovery. Mode = BillingEnforcement:Mode (default Disabled: no billing calls).
+        services.Configure<LeadSphere.Discovery.Function.Billing.DiscoveryBillingOptions>(
+            context.Configuration.GetSection(LeadSphere.Discovery.Function.Billing.DiscoveryBillingOptions.SectionName));
+        services.Configure<LeadSphere.Discovery.Function.Billing.DiscoveryMeteringOptions>(
+            context.Configuration.GetSection(LeadSphere.Discovery.Function.Billing.DiscoveryMeteringOptions.SectionName));
+        Nexa.Billing.Client.BillingClientServiceCollectionExtensions.AddNexaBillingClient(services, context.Configuration);
+        services.AddSingleton<LeadSphere.Discovery.Function.Billing.IAiMeterStore, LeadSphere.Discovery.Function.Billing.SqlAiMeterStore>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter, LeadSphere.Discovery.Function.Billing.DiscoveryAiMeter>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IProviderMeter, LeadSphere.Discovery.Function.Billing.ProviderMeter>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IDiscoveryLimits, LeadSphere.Discovery.Function.Billing.DiscoveryLimits>();
+
         services.AddScoped<ISearchRepository, SearchRepository>();
         services.AddScoped<IDiscoveryJobRepository, DiscoveryJobRepository>();
         services.AddScoped<ICompanyRepository, CompanyRepository>();
         services.AddScoped<IContactRepository, ContactRepository>();
         services.AddScoped<ISignalRepository, SignalRepository>();
         services.AddScoped<ISignalIntelligenceCollector, SignalIntelligenceCollector>();
+        services.AddScoped<LeadSphere.Discovery.Function.Billing.IMonitoringPolicy, LeadSphere.Discovery.Function.Billing.MonitoringPolicy>();
         services.AddScoped<ISignalEvaluationService, SignalEvaluationService>();
 
         services.AddScoped<ILocationResolutionService, LocationResolutionService>();

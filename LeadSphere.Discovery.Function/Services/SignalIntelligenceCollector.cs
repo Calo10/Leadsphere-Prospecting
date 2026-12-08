@@ -65,6 +65,11 @@ public sealed class SignalIntelligenceCollector : ISignalIntelligenceCollector
             {
                 results = await _webSearch.SearchAsync(query, take, context, cancellationToken, countAgainstBudget: false);
             }
+            catch (Nexa.Billing.Client.BillingDeniedException)
+            {
+                // Data budget refused (Enforced): no further paid queries for this evaluation.
+                break;
+            }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "SerpAPI signal search failed for {Company} ({Kind})", companyName, theme.Kind);

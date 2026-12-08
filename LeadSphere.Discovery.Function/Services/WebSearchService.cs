@@ -23,14 +23,24 @@ public sealed class WebSearchService : IWebSearchService
     private readonly WebSearchOptions _options;
     private readonly DiscoveryOptions _discovery;
     private readonly ILogger<WebSearchService> _logger;
+    private readonly LeadSphere.Discovery.Function.Billing.IProviderMeter? _meter;
     private int _calls;
+
+    // Provider/operation ids priced in Nexa (provider_usage_pricing). Bing has no price (API retired 2025-08-11): refused unless Disabled.
+    internal const string SerpApiProvider = "serpapi";
+    internal const string SerpApiOperation = "google_search";
+    internal const string GoogleCseProvider = "google_cse";
+    internal const string BingProvider = "bing";
+    internal const string WebSearchOperation = "web_search";
 
     public WebSearchService(
         IHttpClientFactory httpClientFactory,
         IOptions<WebSearchOptions> options,
         IOptions<DiscoveryOptions> discovery,
-        ILogger<WebSearchService> logger)
+        ILogger<WebSearchService> logger,
+        LeadSphere.Discovery.Function.Billing.IProviderMeter? meter = null)
     {
+        _meter = meter;
         _httpClientFactory = httpClientFactory;
         _options = options.Value;
         _discovery = discovery.Value;
@@ -47,7 +57,8 @@ public sealed class WebSearchService : IWebSearchService
     {
         if (countAgainstBudget)
         {
-            var budget = Math.Max(0, _discovery.MaxWebSearchCallsPerSearch);
+            var budget = Math.Max(0, _discovery.MaxWebSearchCallsPerSearch)
+                + Math.Max(0, LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current?.ExtraWebSearchCalls ?? 0);
             var used = Interlocked.Increment(ref _calls);
             if (budget > 0 && used > budget)
             {
@@ -87,18 +98,19 @@ public sealed class WebSearchService : IWebSearchService
         var trimmedQuery = query.Length > 200 ? query[..200] : query;
         var url = BuildSerpApiUrl(trimmedQuery, num, context);
 
-        using var response = await CreateClient().GetAsync(url, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        // SerpApi bills successful searches only (HTTP 2xx without an "error" field); a 400 or an error body costs nothing.
+        var (status, body) = await MeteredGetAsync(SerpApiProvider, SerpApiOperation, url, null,
+            (code, text) => code is >= 200 and < 300 && !HasSerpApiError(text), cancellationToken);
 
-        if (!response.IsSuccessStatusCode)
+        if (status is < 200 or >= 300)
         {
             _logger.LogWarning(
                 "SerpAPI {Status} for query '{Query}'. Body={Body}",
-                (int)response.StatusCode,
+                status,
                 trimmedQuery,
                 Truncate(body, 400));
 
-            if ((int)response.StatusCode == 400 && !string.IsNullOrWhiteSpace(context?.Location))
+            if (status == 400 && !string.IsNullOrWhiteSpace(context?.Location))
             {
                 _logger.LogInformation("Retrying SerpAPI without location after 400.");
                 return await SearchSerpApiAsync(
@@ -108,7 +120,8 @@ public sealed class WebSearchService : IWebSearchService
                     {
                         Location = null,
                         CountryCode = context.CountryCode,
-                        Language = context.Language
+                        Language = context.Language,
+                        Start = context.Start
                     },
                     cancellationToken);
             }
@@ -151,6 +164,8 @@ public sealed class WebSearchService : IWebSearchService
             url += $"&gl={Uri.EscapeDataString(context.CountryCode.Trim().ToLowerInvariant())}";
         if (!string.IsNullOrWhiteSpace(context?.Language))
             url += $"&hl={Uri.EscapeDataString(context.Language.Trim().ToLowerInvariant())}";
+        if (context?.Start is > 0)
+            url += $"&start={context.Start.Value}";
 
         return url;
     }
@@ -168,10 +183,11 @@ public sealed class WebSearchService : IWebSearchService
             throw new InvalidOperationException("WebSearch:Google ApiKey and SearchEngineId must be configured.");
 
         var url = $"https://www.googleapis.com/customsearch/v1?key={Uri.EscapeDataString(_options.Google.ApiKey)}&cx={Uri.EscapeDataString(_options.Google.SearchEngineId)}&q={Uri.EscapeDataString(query)}&num={Math.Min(maxResults, 10)}";
-        using var response = await CreateClient().GetAsync(url, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        var (status, body) = await MeteredGetAsync(GoogleCseProvider, WebSearchOperation, url, null, (code, _) => code is >= 200 and < 300, cancellationToken);
+        if (status is < 200 or >= 300)
+            throw new HttpRequestException($"Google Custom Search returned {status}.");
 
-        using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
+        using var document = JsonDocument.Parse(body);
         if (!document.RootElement.TryGetProperty("items", out var items))
             return [];
 
@@ -197,14 +213,12 @@ public sealed class WebSearchService : IWebSearchService
         if (string.IsNullOrWhiteSpace(_options.Bing.ApiKey))
             throw new InvalidOperationException("WebSearch:Bing:ApiKey is not configured.");
 
-        var client = CreateClient();
-        client.DefaultRequestHeaders.TryAddWithoutValidation("Ocp-Apim-Subscription-Key", _options.Bing.ApiKey);
-
         var url = $"https://api.bing.microsoft.com/v7.0/search?q={Uri.EscapeDataString(query)}&count={maxResults}";
-        using var response = await client.GetAsync(url, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        var (status, body) = await MeteredGetAsync(BingProvider, WebSearchOperation, url, _options.Bing.ApiKey, (code, _) => code is >= 200 and < 300, cancellationToken);
+        if (status is < 200 or >= 300)
+            throw new HttpRequestException($"Bing Search returned {status}.");
 
-        using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
+        using var document = JsonDocument.Parse(body);
         if (!document.RootElement.TryGetProperty("webPages", out var webPages) ||
             !webPages.TryGetProperty("value", out var values))
             return [];
@@ -223,6 +237,45 @@ public sealed class WebSearchService : IWebSearchService
     }
 
     private HttpClient CreateClient() => _httpClientFactory.CreateClient("WebSearch");
+
+    private static bool HasSerpApiError(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("error", out _);
+        }
+        catch (JsonException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// One HTTP call to a paid provider = one metered unit (reserve → call → confirm with what the provider billed). A refusal (Enforced:
+    /// budget exhausted, pricing missing, billing unreachable) throws <see cref="Nexa.Billing.Client.BillingDeniedException"/> WITHOUT calling the provider.
+    /// </summary>
+    private async Task<(int Status, string Body)> MeteredGetAsync(string provider, string operation, string url, string? bingKey,
+        Func<int, string, bool> billed, CancellationToken ct)
+    {
+        async Task<((int, string) Result, bool Billed)> Send(CancellationToken token)
+        {
+            var client = CreateClient();
+            if (bingKey is not null) client.DefaultRequestHeaders.TryAddWithoutValidation("Ocp-Apim-Subscription-Key", bingKey);
+            using var response = await client.GetAsync(url, token);
+            var text = await response.Content.ReadAsStringAsync(token);
+            var code = (int)response.StatusCode;
+            return ((code, text), billed(code, text));
+        }
+
+        if (_meter is null) return (await Send(ct)).Result;
+        var outcome = await _meter.InvokeAsync(provider, operation, Send, ct);
+        if (outcome is { } done) return done.Result;
+        var denial = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current?.Denied
+            ?? new Nexa.Billing.Client.BillingDenial(Nexa.Billing.Client.BillingErrorCodes.FeatureUnavailable, "This data source is not available.", "leadsphere",
+                LeadSphere.Discovery.Function.Billing.ProviderMeter.BudgetFeature, null, null, 1, null, false, null, "no_billing_scope");
+        throw new Nexa.Billing.Client.BillingDeniedException(denial);
+    }
 }
 
 public static class WebSearchQueryBuilder

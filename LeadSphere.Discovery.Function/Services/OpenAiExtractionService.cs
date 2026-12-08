@@ -25,13 +25,17 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
         IHttpClientFactory httpClientFactory,
         ILocationResolutionService locations,
         IOptions<OpenAiOptions> options,
-        ILogger<OpenAiExtractionService> logger)
+        ILogger<OpenAiExtractionService> logger,
+        LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? meter = null)
     {
+        _meter = meter;
         _httpClientFactory = httpClientFactory;
         _locations = locations;
         _options = options.Value;
         _logger = logger;
     }
+
+    private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? _meter;
 
     public async Task<AiExtractionResult> ExtractAsync(SearchRecord search, CompanyCandidate candidate, CancellationToken cancellationToken)
     {
@@ -132,7 +136,7 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
         userPrompt.AppendLine("Page text:");
         userPrompt.AppendLine(candidate.RawText ?? candidate.Description ?? string.Empty);
 
-        var messageContent = await CompleteJsonAsync(systemPrompt, userPrompt.ToString(), cancellationToken);
+        var messageContent = await CompleteJsonAsync(systemPrompt, userPrompt.ToString(), cancellationToken, "extract_company");
         if (string.IsNullOrWhiteSpace(messageContent))
             return new AiExtractionResult();
 
@@ -217,7 +221,7 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
 
         try
         {
-            var messageContent = await CompleteJsonAsync(systemPrompt, userPrompt.ToString(), cancellationToken);
+            var messageContent = await CompleteJsonAsync(systemPrompt, userPrompt.ToString(), cancellationToken, "score_contacts");
             if (string.IsNullOrWhiteSpace(messageContent))
                 return;
 
@@ -259,7 +263,7 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
         userPrompt.Append(signals.ToPromptBlock());
     }
 
-    private async Task<string?> CompleteJsonAsync(string systemPrompt, string userPrompt, CancellationToken cancellationToken)
+    private async Task<string?> CompleteJsonAsync(string systemPrompt, string userPrompt, CancellationToken cancellationToken, string operation = "extract")
     {
         if (string.IsNullOrWhiteSpace(_options.ApiKey))
             throw new InvalidOperationException("OpenAI:ApiKey is not configured.");
@@ -278,6 +282,8 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
             ["response_format"] = new { type = "json_object" },
             ["max_completion_tokens"] = 4000
         };
+        if (_options.ReasoningEffortFor(operation) is { } effort)
+            payload["reasoning_effort"] = effort;
         if (!useAzure)
             payload["model"] = _options.Model;
 
@@ -290,15 +296,23 @@ public sealed class OpenAiExtractionService : IOpenAiExtractionService
 
         request.Content = new StringContent(JsonSerializer.Serialize(payload, JsonDefaults.Web), Encoding.UTF8, "application/json");
 
-        using var response = await client.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
+        async Task<(int Status, string Body)> Send(CancellationToken token)
         {
-            var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            _logger.LogError("OpenAI request failed with status {StatusCode}: {Body}", (int)response.StatusCode, errorBody);
-            response.EnsureSuccessStatusCode();
+            using var response = await client.SendAsync(request, token);
+            return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(token));
         }
 
-        using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
+        // Billing: every provider invocation is reserved and confirmed with the provider-reported usage (pass-through when disabled).
+        var (status, body) = _meter is null
+            ? await Send(cancellationToken)
+            : await _meter.InvokeAsync(operation, _options.Deployment, systemPrompt, userPrompt, 4000, Send, cancellationToken);
+        if (status is < 200 or >= 300)
+        {
+            _logger.LogError("OpenAI request failed with status {StatusCode}: {Body}", status, body.Length > 1500 ? body[..1500] : body);
+            throw new HttpRequestException($"OpenAI request failed with status {status}.", null, (System.Net.HttpStatusCode)status);
+        }
+
+        using var document = JsonDocument.Parse(body);
         return document.RootElement
             .GetProperty("choices")[0]
             .GetProperty("message")

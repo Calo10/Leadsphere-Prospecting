@@ -70,6 +70,32 @@ public class AiPoweredDiscoveryServiceTests
     }
 
     [Fact]
+    public async Task RunAsync_never_analyzes_more_companies_than_the_plan_depth()
+    {
+        var orgId = Guid.NewGuid();
+        var companies = new FakeCompanyRepository();
+        var http = new FakeOpenAiHttpClientFactory(batchSize: 3);
+        var service = new AiPoweredDiscoveryService(companies, new FakeContactRepository(), http,
+            MsOptions.Create(new OpenAiOptions { Provider = "OpenAI", ApiKey = "k", BaseUrl = "https://openai.test/v1/" }),
+            MsOptions.Create(new AIPoweredSearchOptions { MaxCompaniesPerSearch = 500, MinCompaniesTarget = 500, CompaniesPerBatch = 5, MaxResearchBatches = 10 }),
+            NullLogger<AiPoweredDiscoveryService>.Instance);
+
+        using var scope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Begin(orgId, Guid.NewGuid(), "run", null);
+        var current = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current!;
+        current.MaxCompanies = 10;
+        current.AnalyzedCompanies = 4; // analyzed by an earlier delivery of the same job
+
+        await service.RunAsync(
+            new DiscoveryJobMessage { JobId = Guid.NewGuid(), SearchId = Guid.NewGuid(), OrgId = orgId },
+            new SearchRecord { Id = Guid.NewGuid(), OrgId = orgId, Name = "n", ProfileDescription = "Find nearshore software companies for US buyers now.",
+                TargetCompanies = true, SearchMode = "AIPoweredSearch", Status = "running" },
+            new WebSearchContext(), null, isPretest: false, tryAbort: (_, _, _, _) => Task.FromResult(false), CancellationToken.None);
+
+        current.AnalyzedCompanies.Should().BeLessThanOrEqualTo(10);
+        companies.Inserted.Count.Should().BeLessThanOrEqualTo(6);
+    }
+
+    [Fact]
     public async Task RunAsync_fails_when_model_returns_no_companies()
     {
         var http = new FakeOpenAiHttpClientFactory(batchSize: 0);
