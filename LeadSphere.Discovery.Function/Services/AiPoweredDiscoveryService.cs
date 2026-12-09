@@ -1,0 +1,714 @@
+using System.Text;
+using System.Text.Json;
+using LeadSphere.Discovery.Function.Infrastructure;
+using LeadSphere.Discovery.Function.Models;
+using LeadSphere.Discovery.Function.Options;
+using LeadSphere.Discovery.Function.Repositories;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace LeadSphere.Discovery.Function.Services;
+
+public interface IAiPoweredDiscoveryService
+{
+    Task<(int CompaniesInserted, int ContactsInserted)> RunAsync(
+        DiscoveryJobMessage message,
+        SearchRecord search,
+        WebSearchContext searchContext,
+        string? locationHint,
+        bool isPretest,
+        Func<DiscoveryJobMessage, int, int, CancellationToken, Task<bool>> tryAbort,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Claude-style AIPowered discovery: only Azure OpenAI (leadsphere-discovery) research loops.
+/// No SerpAPI / Bing / Google CSE / scrape web-search path.
+/// </summary>
+public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
+{
+    private readonly ICompanyRepository _companies;
+    private readonly IContactRepository _contacts;
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly OpenAiOptions _openAi;
+    private readonly AIPoweredSearchOptions _options;
+    private readonly ILogger<AiPoweredDiscoveryService> _logger;
+
+    public AiPoweredDiscoveryService(
+        ICompanyRepository companies,
+        IContactRepository contacts,
+        IHttpClientFactory httpClientFactory,
+        IOptions<OpenAiOptions> openAi,
+        IOptions<AIPoweredSearchOptions> options,
+        ILogger<AiPoweredDiscoveryService> logger,
+        LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? meter = null,
+        IDiscoveryJobRepository? jobs = null)
+    {
+        _meter = meter;
+        _jobs = jobs;
+        _companies = companies;
+        _contacts = contacts;
+        _httpClientFactory = httpClientFactory;
+        _openAi = openAi.Value;
+        _options = options.Value;
+        _logger = logger;
+    }
+
+    private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? _meter;
+    private readonly IDiscoveryJobRepository? _jobs;
+
+    public async Task<(int CompaniesInserted, int ContactsInserted)> RunAsync(
+        DiscoveryJobMessage message,
+        SearchRecord search,
+        WebSearchContext searchContext,
+        string? locationHint,
+        bool isPretest,
+        Func<DiscoveryJobMessage, int, int, CancellationToken, Task<bool>> tryAbort,
+        CancellationToken cancellationToken)
+    {
+        var maxCompanies = isPretest
+            ? Math.Max(1, Math.Min(5, _options.MaxCompaniesPerSearch))
+            : Math.Max(1, _options.MaxCompaniesPerSearch);
+        var batchSize = isPretest
+            ? maxCompanies
+            : Math.Clamp(_options.CompaniesPerBatch, 5, 20);
+        var maxBatches = isPretest
+            ? 1
+            : Math.Max(1, _options.MaxResearchBatches);
+        var minTarget = isPretest
+            ? maxCompanies
+            : Math.Clamp(_options.MinCompaniesTarget, 1, maxCompanies);
+
+        var companiesInserted = 0;
+        var contactsInserted = 0;
+        var seenDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var emptyEnrichment = new CompanyEnrichmentData();
+        var staleBatches = 0;
+        var maxStale = Math.Max(3, _options.MaxStaleBatches);
+        var recoveries = 0;
+        var maxRecoveries = Math.Max(0, _options.MaxRecoveryCalls);
+        var lastOutcome = ResearchOutcome.Ok;
+        var capacityReached = false;
+
+        _logger.LogInformation(
+            "AIPoweredSearch {SearchId} model-only research: target {Target}, batchSize {BatchSize}, maxBatches {MaxBatches}",
+            search.Id,
+            minTarget,
+            batchSize,
+            maxBatches);
+
+        for (var batch = 1; batch <= maxBatches && companiesInserted < maxCompanies; batch++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (await tryAbort(message, companiesInserted, contactsInserted, cancellationToken))
+                return (companiesInserted, contactsInserted);
+
+            var remaining = maxCompanies - companiesInserted;
+            var askFor = Math.Min(batchSize, remaining);
+            // Search depth (Enforced): companies analyzed by the whole logical search, redeliveries included. Never exceeded by a batch.
+            var scope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current;
+            if (scope?.MaxCompanies is not null)
+            {
+                askFor = Math.Min(askFor, scope.RemainingDepth(int.MaxValue));
+                if (askFor <= 0)
+                {
+                    _logger.LogInformation("AIPoweredSearch {SearchId} reached the search depth of the plan ({Depth} companies analyzed)", search.Id, scope.MaxCompanies);
+                    break;
+                }
+            }
+            List<SynthesizedLead> leads;
+            try
+            {
+                var (first, outcome) = await ResearchBatchAsync(
+                    search,
+                    askFor,
+                    seenDomains,
+                    seenNames,
+                    companiesInserted,
+                    minTarget,
+                    batch,
+                    cancellationToken);
+                leads = first;
+                // Bounded recovery (Phase 6.2): at most ONE extra call per batch and at most MaxRecoveryCalls per search. Every call is
+                // metered with its real tokens; the customer's search unit is never charged again; depth and capacity still apply.
+                if (outcome != ResearchOutcome.Ok && recoveries < maxRecoveries && !isPretest)
+                {
+                    recoveries++;
+                    var retryAsk = outcome == ResearchOutcome.Truncated ? Math.Max(5, askFor / 2) : askFor;
+                    var retryAngle = outcome == ResearchOutcome.GenuineEmpty
+                        ? "No special angle: any further companies that match the ICP and are not excluded."
+                        : null;
+                    _logger.LogInformation("AIPoweredSearch {SearchId} batch {Batch}: {Outcome}; recovery {Used}/{Max} (ask {Ask})",
+                        search.Id, batch, outcome, recoveries, maxRecoveries, retryAsk);
+                    (leads, outcome) = await ResearchBatchAsync(search, retryAsk, seenDomains, seenNames, companiesInserted, minTarget, batch,
+                        cancellationToken, retryAngle);
+                }
+                lastOutcome = outcome;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Keep going toward 500 even if one model call times out / fails.
+                staleBatches++;
+                _logger.LogWarning(
+                    ex,
+                    "AIPoweredSearch {SearchId} batch {Batch} model call failed; stale={Stale}/{MaxStale}, inserted={Inserted}",
+                    search.Id,
+                    batch,
+                    staleBatches,
+                    maxStale,
+                    companiesInserted);
+                if (staleBatches >= maxStale)
+                    break;
+                continue;
+            }
+
+            _logger.LogInformation(
+                "AIPoweredSearch {SearchId} batch {Batch}/{MaxBatches}: model returned {Count} leads (inserted {Inserted}/{Target})",
+                search.Id,
+                batch,
+                maxBatches,
+                leads.Count,
+                companiesInserted,
+                minTarget);
+
+            if (scope is not null)
+            {
+                // Everything the model returned was analyzed (paid), whether or not it is stored; never more than what was asked for.
+                if (leads.Count > askFor) leads = leads.Take(askFor).ToList();
+                scope.AnalyzedCompanies += leads.Count;
+                await PersistAnalyzedAsync(message, scope, cancellationToken);
+            }
+
+            var insertedThisBatch = 0;
+            foreach (var lead in leads)
+            {
+                if (companiesInserted >= maxCompanies)
+                    break;
+                if (await tryAbort(message, companiesInserted, contactsInserted, cancellationToken))
+                    return (companiesInserted, contactsInserted);
+
+                if (lead.Company is null || string.IsNullOrWhiteSpace(lead.Company.Name))
+                    continue;
+                if (lead.FitScore is < 0.25)
+                    continue;
+
+                var nameKey = lead.Company.Name.Trim();
+                if (!seenNames.Add(nameKey))
+                    continue;
+
+                var domain = FirstNonEmpty(
+                    lead.Company.Domain,
+                    DomainNormalizer.ExtractDomain(lead.Company.Website),
+                    DomainNormalizer.ExtractDomain(lead.SourceUrl));
+                if (!string.IsNullOrWhiteSpace(domain))
+                {
+                    if (!seenDomains.Add(domain))
+                        continue;
+                    if (await _companies.ExistsByDomainAsync(message.OrgId, domain, cancellationToken))
+                        continue;
+                    lead.Company.Domain = domain;
+                }
+
+                if (IsRejectedByFeedback(search, domain, lead.Company.Name))
+                    continue;
+
+                lead.Company.Website ??= lead.SourceUrl;
+
+                var storedId = await _companies.InsertWithinCapacityAsync(
+                    message.OrgId,
+                    message.SearchId,
+                    lead.Company,
+                    new AiExtractionResult
+                    {
+                        Company = lead.Company,
+                        Contacts = [],
+                        FitScore = lead.FitScore,
+                        ConfidenceScore = lead.ConfidenceScore,
+                        AiSummary = lead.AiSummary
+                    },
+                    emptyEnrichment,
+                    scope?.ProspectLimit,
+                    cancellationToken);
+                if (storedId is not { } companyId)
+                {
+                    // Stored-prospect capacity full (checked atomically): stop before any further paid research.
+                    capacityReached = true;
+                    break;
+                }
+                companiesInserted++;
+                insertedThisBatch++;
+
+                if (!string.IsNullOrWhiteSpace(lead.Email) || !string.IsNullOrWhiteSpace(lead.Phone))
+                {
+                    var contact = new AiContactData
+                    {
+                        FullName = lead.Company.Name,
+                        FirstName = lead.Company.Name,
+                        Email = lead.Email,
+                        Phone = lead.Phone,
+                        JobTitle = "Company contact",
+                        AiSummary = lead.BuySignal
+                    };
+                    var inserted = await _contacts.InsertAsync(
+                        message.OrgId,
+                        message.SearchId,
+                        companyId,
+                        contact,
+                        emailValidation: null,
+                        locationHint,
+                        companyLinkedInUrl: null,
+                        cancellationToken);
+                    if (inserted)
+                        contactsInserted++;
+                }
+            }
+
+            if (capacityReached)
+            {
+                _logger.LogInformation("AIPoweredSearch {SearchId} stopped: stored-prospect capacity reached", search.Id);
+                LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current?.MarkCapacityReached();
+                break;
+            }
+
+            if (insertedThisBatch == 0)
+            {
+                staleBatches++;
+                _logger.LogInformation(
+                    "AIPoweredSearch {SearchId} batch {Batch} inserted 0 new companies (duplicates/empty). stale={Stale}/{MaxStale}",
+                    search.Id,
+                    batch,
+                    staleBatches,
+                    maxStale);
+                if (staleBatches >= maxStale)
+                    break;
+            }
+            else
+            {
+                staleBatches = 0;
+            }
+
+            if (companiesInserted >= minTarget)
+                break;
+        }
+
+        _logger.LogInformation(
+            "AIPoweredSearch {SearchId} finished model-only research: {Companies} companies, {Contacts} contacts (target {Target}); recoveries {Recoveries}, last outcome {Outcome}",
+            search.Id,
+            companiesInserted,
+            contactsInserted,
+            minTarget,
+            recoveries,
+            lastOutcome);
+
+        if (!isPretest && companiesInserted == 0)
+        {
+            throw new InvalidOperationException(
+                "AIPoweredSearch inserted 0 companies from leadsphere-discovery. Check OpenAI deployment/config and the search profile.");
+        }
+
+        return (companiesInserted, contactsInserted);
+    }
+
+    private async Task PersistAnalyzedAsync(DiscoveryJobMessage message, LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope scope, CancellationToken ct)
+    {
+        if (_jobs is null) return;
+        try { await _jobs.SetCompaniesAnalyzedAsync(message.OrgId, message.JobId, scope.AnalyzedCompanies, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogWarning(ex, "Could not persist analyzed-company counter of job {JobId}", message.JobId); }
+    }
+
+    private async Task<(List<SynthesizedLead> Leads, ResearchOutcome Outcome)> ResearchBatchAsync(
+        SearchRecord search,
+        int askFor,
+        IReadOnlyCollection<string> seenDomains,
+        IReadOnlyCollection<string> seenNames,
+        int inserted,
+        int target,
+        int batchNumber,
+        CancellationToken cancellationToken,
+        string? angleOverride = null)
+    {
+        var systemPrompt = """
+            You are LeadSphere's B2B research agent (same job as a senior SDR researcher).
+            Return ONLY valid JSON (no markdown) with this exact shape:
+            {
+              "companies": [
+                {
+                  "name": "Acme Soft",
+                  "website": "https://acmesoft.com",
+                  "domain": "acmesoft.com",
+                  "industry": "Software",
+                  "location": "Bogotá, Colombia",
+                  "address": null,
+                  "description": "Nearshore product engineering studio.",
+                  "employeeCount": 80,
+                  "email": "info@acmesoft.com",
+                  "phone": null,
+                  "buySignal": "Sells nearshore software to US buyers",
+                  "sourceUrl": "https://acmesoft.com",
+                  "fitScore": 0.86,
+                  "confidenceScore": 0.7,
+                  "aiSummary": "LatAm nearshore software company"
+                }
+              ]
+            }
+
+            Rules:
+            - Produce REAL operating companies that match the ICP.
+            - Prefer companies with a real website/domain.
+            - Company inboxes (info@, hello@, sales@, contact@) are allowed; omit personal emails.
+            - Omit phone/address when unsure. Do not invent them.
+            - Never repeat excluded names/domains. Every company in this batch MUST be new.
+            - Honor geo/industry constraints.
+            - Return as many companies as requested in this batch.
+            - Diversify: different countries/cities, niches, company sizes, and service lines across batches.
+            """;
+
+        var angle = angleOverride ?? batchNumber switch
+        {
+            1 => "Focus on well-known / mid-market providers first.",
+            2 => "Focus on smaller boutique / specialized firms not in the exclude list.",
+            3 => "Focus on different countries/cities than the previous batch.",
+            4 => "Focus on AI/agents, automation, or product studios matching the ICP.",
+            5 => "Focus on staffing/staff-augmentation and dedicated team vendors.",
+            _ => $"Focus on a fresh niche angle for batch {batchNumber}; avoid popular names already excluded."
+        };
+
+        var userPrompt = new StringBuilder();
+        userPrompt.AppendLine("Search profile (ICP):");
+        userPrompt.AppendLine(SearchFeedbackSignals.OriginalProfile(search.ProfileDescription));
+        if (search.Criteria is not null)
+        {
+            userPrompt.AppendLine($"Industry: {search.Criteria.Industry}");
+            userPrompt.AppendLine($"Location: {search.Criteria.Location}");
+            userPrompt.AppendLine($"Company size: {search.Criteria.EmployeeMin}-{search.Criteria.EmployeeMax}");
+            if (!string.IsNullOrWhiteSpace(search.Criteria.Tags))
+                userPrompt.AppendLine($"Tags: {search.Criteria.Tags}");
+            if (!string.IsNullOrWhiteSpace(search.Criteria.Notes))
+                userPrompt.AppendLine($"Notes: {search.Criteria.Notes}");
+        }
+
+        var feedback = search.FeedbackSignals;
+        if (feedback?.HasAny == true)
+            userPrompt.AppendLine(feedback.ToPromptBlock());
+
+        userPrompt.AppendLine($"Batch number: {batchNumber}");
+        userPrompt.AppendLine($"Batch angle: {angle}");
+        userPrompt.AppendLine($"Already inserted: {inserted}");
+        userPrompt.AppendLine($"Target company count: {target}");
+        userPrompt.AppendLine($"Return exactly {askFor} NEW companies in this batch when possible.");
+        if (seenNames.Count > 0)
+        {
+            userPrompt.AppendLine("Exclude these company names (already have):");
+            foreach (var name in seenNames.TakeLast(100))
+                userPrompt.AppendLine($"- {name}");
+        }
+
+        if (seenDomains.Count > 0)
+        {
+            userPrompt.AppendLine("Exclude these domains (already have):");
+            foreach (var domain in seenDomains.TakeLast(100))
+                userPrompt.AppendLine($"- {domain}");
+        }
+
+        var (content, finish) = await CompleteJsonAsync(systemPrompt, userPrompt.ToString(), cancellationToken);
+        var leads = string.IsNullOrWhiteSpace(content) ? [] : ParseResearchBatch(content);
+        var outcome = ClassifyResearch(content, finish, leads.Count);
+        if (outcome != ResearchOutcome.Ok)
+        {
+            _logger.LogWarning(
+                "AIPowered research batch {Batch}: {Outcome} (finish {Finish}). Raw content preview: {Preview}",
+                batchNumber, outcome, finish,
+                content is null ? "(none)" : content.Length > 300 ? content[..300] : content);
+        }
+
+        return (leads.Take(askFor).ToList(), outcome);
+    }
+
+    /// <summary>Outcome of one research call: what came back, so failures are never mistaken for "no matching companies".</summary>
+    public enum ResearchOutcome { Ok, GenuineEmpty, Truncated, ParseFailed, CallFailed }
+
+    /// <summary>
+    /// Classifies a research response. <c>finish_reason=length</c> = truncated (output budget spent, usually by reasoning); no content =
+    /// call failed; content without a parseable company list = parse failure; a well-formed empty list = the model knows no further matches.
+    /// </summary>
+    public static ResearchOutcome ClassifyResearch(string? content, string? finishReason, int parsedCompanies)
+    {
+        if (parsedCompanies > 0) return ResearchOutcome.Ok;
+        if (string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase)) return ResearchOutcome.Truncated;
+        if (string.IsNullOrWhiteSpace(content)) return ResearchOutcome.CallFailed;
+        return IsEmptyCompanyList(content) ? ResearchOutcome.GenuineEmpty : ResearchOutcome.ParseFailed;
+    }
+
+    private static bool IsEmptyCompanyList(string content)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(StripCodeFence(content));
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Array) return root.GetArrayLength() == 0;
+            return root.ValueKind == JsonValueKind.Object && TryGetArray(root, out var a, "companies", "Companies", "leads", "results", "items") && a.GetArrayLength() == 0;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static List<SynthesizedLead> ParseResearchBatch(string content)
+    {
+        var json = StripCodeFence(content);
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            JsonElement array;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                array = root;
+            }
+            else if (!TryGetArray(root, out array, "companies", "Companies", "leads", "results", "items"))
+            {
+                return [];
+            }
+
+            var leads = new List<SynthesizedLead>();
+            foreach (var item in array.EnumerateArray())
+            {
+                var lead = MapLead(item);
+                if (lead?.Company is not null && !string.IsNullOrWhiteSpace(lead.Company.Name))
+                    leads.Add(lead);
+            }
+
+            return leads;
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static SynthesizedLead? MapLead(JsonElement item)
+    {
+        // Flat shape (preferred) or nested { company: {...}, email, ... }
+        var companyEl = item;
+        if (item.TryGetProperty("company", out var nested) || item.TryGetProperty("Company", out nested))
+            companyEl = nested;
+
+        var name = GetString(companyEl, "name", "Name");
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+
+        return new SynthesizedLead
+        {
+            Company = new AiCompanyData
+            {
+                Name = name.Trim(),
+                Website = GetString(companyEl, "website", "Website"),
+                Domain = GetString(companyEl, "domain", "Domain"),
+                Industry = GetString(companyEl, "industry", "Industry"),
+                Location = GetString(companyEl, "location", "Location"),
+                Address = GetString(companyEl, "address", "Address"),
+                Description = GetString(companyEl, "description", "Description"),
+                EmployeeCount = GetInt(companyEl, "employeeCount", "EmployeeCount")
+            },
+            Email = GetString(item, "email", "Email") ?? GetString(companyEl, "email", "Email"),
+            Phone = GetString(item, "phone", "Phone") ?? GetString(companyEl, "phone", "Phone"),
+            BuySignal = GetString(item, "buySignal", "BuySignal"),
+            SourceUrl = GetString(item, "sourceUrl", "SourceUrl") ?? GetString(companyEl, "website", "Website"),
+            FitScore = NormalizeScore(GetDouble(item, "fitScore", "FitScore") ?? 0.7),
+            ConfidenceScore = NormalizeScore(GetDouble(item, "confidenceScore", "ConfidenceScore") ?? 0.6),
+            AiSummary = GetString(item, "aiSummary", "AiSummary")
+        };
+    }
+
+    private static double NormalizeScore(double score)
+    {
+        // Model sometimes returns 0-100 instead of 0-1.
+        if (score > 1.0)
+            score /= 100.0;
+        return Math.Clamp(score, 0, 1);
+    }
+
+    private static bool TryGetArray(JsonElement root, out JsonElement array, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Array)
+            {
+                array = el;
+                return true;
+            }
+        }
+
+        array = default;
+        return false;
+    }
+
+    private static string StripCodeFence(string content)
+    {
+        var trimmed = content.Trim();
+        if (!trimmed.StartsWith("```", StringComparison.Ordinal))
+            return trimmed;
+
+        var firstNl = trimmed.IndexOf('\n');
+        if (firstNl < 0)
+            return trimmed;
+        trimmed = trimmed[(firstNl + 1)..];
+        var end = trimmed.LastIndexOf("```", StringComparison.Ordinal);
+        if (end >= 0)
+            trimmed = trimmed[..end];
+        return trimmed.Trim();
+    }
+
+    private static string? GetString(JsonElement el, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String)
+            {
+                var value = prop.GetString();
+                if (!string.IsNullOrWhiteSpace(value))
+                    return value;
+            }
+        }
+
+        return null;
+    }
+
+    private static int? GetInt(JsonElement el, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!el.TryGetProperty(name, out var prop))
+                continue;
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var n))
+                return n;
+            if (prop.ValueKind == JsonValueKind.String && int.TryParse(prop.GetString(), out n))
+                return n;
+        }
+
+        return null;
+    }
+
+    private static double? GetDouble(JsonElement el, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!el.TryGetProperty(name, out var prop))
+                continue;
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var n))
+                return n;
+            if (prop.ValueKind == JsonValueKind.String && double.TryParse(prop.GetString(), out n))
+                return n;
+        }
+
+        return null;
+    }
+
+    private static bool IsRejectedByFeedback(SearchRecord search, string? domain, string? name)
+    {
+        var feedback = search.FeedbackSignals;
+        return feedback?.RejectsCompany(domain, name) == true;
+    }
+
+    private static string? FirstNonEmpty(params string?[] values) =>
+        values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
+
+    private async Task<(string? Content, string? Finish)> CompleteJsonAsync(string systemPrompt, string userPrompt, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(_openAi.ApiKey))
+            throw new InvalidOperationException("OpenAI:ApiKey is not configured.");
+
+        var first = await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: true, cancellationToken);
+        if (first.Status != 400)
+            return (first.Content, first.Finish);
+
+        // Only a 400 can mean "this deployment rejects response_format": retry once without it. Throttling (429) and server errors are
+        // NOT repeated here (that used to pay for a second identical call); the batch recovery policy decides.
+        _logger.LogWarning("AIPowered OpenAI request with response_format was rejected (400); retrying without it");
+        var second = await SendChatAsync(systemPrompt, userPrompt, includeResponseFormat: false, cancellationToken);
+        return (second.Content, second.Finish);
+    }
+
+    private async Task<(string? Content, string? Finish, int Status)> SendChatAsync(
+        string systemPrompt,
+        string userPrompt,
+        bool includeResponseFormat,
+        CancellationToken cancellationToken)
+    {
+        var useAzure = string.Equals(_openAi.Provider, "Azure", StringComparison.OrdinalIgnoreCase);
+
+        // leadsphere-discovery (reasoning models) rejects temperature and max_tokens.
+        // Use max_completion_tokens and omit temperature.
+        var messages = new object[]
+        {
+            new { role = "system", content = systemPrompt },
+            new { role = "user", content = userPrompt }
+        };
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["messages"] = messages,
+            ["max_completion_tokens"] = 8000
+        };
+        if (_openAi.ReasoningEffortFor("ai_research") is { } effort)
+            payload["reasoning_effort"] = effort;
+        if (!useAzure)
+            payload["model"] = _openAi.Model;
+        if (includeResponseFormat)
+            payload["response_format"] = new { type = "json_object" };
+
+        var client = _httpClientFactory.CreateClient("OpenAI");
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildChatCompletionsEndpoint(useAzure));
+        if (useAzure)
+            request.Headers.TryAddWithoutValidation("api-key", _openAi.ApiKey);
+        else
+            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_openAi.ApiKey}");
+
+        request.Content = new StringContent(JsonSerializer.Serialize(payload, JsonDefaults.Web), Encoding.UTF8, "application/json");
+
+        async Task<(int Status, string Body)> Send(CancellationToken token)
+        {
+            using var response = await client.SendAsync(request, token);
+            return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(token));
+        }
+
+        // Billing: every research batch is reserved and confirmed with the provider-reported usage (pass-through when disabled).
+        var (status, body) = _meter is null
+            ? await Send(cancellationToken)
+            : await _meter.InvokeAsync("ai_research", _openAi.Deployment, systemPrompt, userPrompt, 8000, Send, cancellationToken);
+        if (status is < 200 or >= 300)
+        {
+            _logger.LogError(
+                "AIPowered OpenAI request failed with status {StatusCode}: {Body}",
+                status,
+                body.Length > 1500 ? body[..1500] : body);
+            return (null, null, status);
+        }
+
+        using var document = JsonDocument.Parse(body);
+        var choice = document.RootElement.GetProperty("choices")[0];
+        var finish = choice.TryGetProperty("finish_reason", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null;
+        var text = choice.GetProperty("message").TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+        return (text, finish, status);
+    }
+
+    private Uri BuildChatCompletionsEndpoint(bool useAzure)
+    {
+        if (!useAzure)
+            return new Uri(new Uri(_openAi.BaseUrl, UriKind.Absolute), "chat/completions");
+
+        var resource = _openAi.Endpoint.TrimEnd('/');
+        return new Uri($"{resource}/openai/deployments/{_openAi.Deployment}/chat/completions?api-version={_openAi.ApiVersion}");
+    }
+
+    private sealed class SynthesizedLead
+    {
+        public AiCompanyData? Company { get; set; }
+        public string? Email { get; set; }
+        public string? Phone { get; set; }
+        public string? BuySignal { get; set; }
+        public string? SourceUrl { get; set; }
+        public double? FitScore { get; set; }
+        public double? ConfidenceScore { get; set; }
+        public string? AiSummary { get; set; }
+    }
+}

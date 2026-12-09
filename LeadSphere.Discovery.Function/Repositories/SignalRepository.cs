@@ -13,6 +13,8 @@ public interface ISignalRepository
     Task<Guid> InsertSnapshotAsync(Guid signalId, SignalSnapshotRecord snapshot, CancellationToken cancellationToken);
     Task InsertEventsAsync(Guid signalId, Guid? snapshotId, IReadOnlyList<SignalEventDraft> events, DateTimeOffset eventDate, CancellationToken cancellationToken);
     Task MarkEvaluatedAsync(Guid orgId, Guid id, string status, DateTimeOffset evaluatedAt, CancellationToken cancellationToken);
+    /// <summary>A manual request set the monitor to collecting but it is not due: back to active, evaluation time unchanged.</summary>
+    Task RestoreActiveIfCollectingAsync(Guid orgId, Guid id, CancellationToken cancellationToken) => Task.CompletedTask;
     Task<SignalSnapshotPayload?> CollectCompanySnapshotAsync(Guid orgId, Guid companyId, CancellationToken cancellationToken);
 }
 
@@ -37,7 +39,8 @@ public sealed class SignalRepository : ISignalRepository
                 org_id AS OrgId,
                 company_id AS CompanyId,
                 status AS Status,
-                end_date AS EndDate
+                end_date AS EndDate,
+                last_evaluation_date AS LastEvaluationDate
             FROM ls_signals
             WHERE status IN (@Active, @Collecting)
               AND (end_date <= @Now OR last_evaluation_date IS NULL OR last_evaluation_date <= @StaleBefore)
@@ -64,7 +67,8 @@ public sealed class SignalRepository : ISignalRepository
                 org_id AS OrgId,
                 company_id AS CompanyId,
                 status AS Status,
-                end_date AS EndDate
+                end_date AS EndDate,
+                last_evaluation_date AS LastEvaluationDate
             FROM ls_signals
             WHERE org_id = @OrgId AND id = @SignalId;";
 
@@ -171,6 +175,14 @@ public sealed class SignalRepository : ISignalRepository
             }, cancellationToken: cancellationToken);
             await connection.ExecuteAsync(command);
         }
+    }
+
+    public async Task RestoreActiveIfCollectingAsync(Guid orgId, Guid id, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE ls_signals SET status = @Active WHERE org_id = @OrgId AND id = @Id AND status = @Collecting",
+            new { OrgId = orgId, Id = id, Active = SignalStatuses.Active, Collecting = SignalStatuses.Collecting }, cancellationToken: cancellationToken));
     }
 
     public async Task MarkEvaluatedAsync(Guid orgId, Guid id, string status, DateTimeOffset evaluatedAt, CancellationToken cancellationToken)
