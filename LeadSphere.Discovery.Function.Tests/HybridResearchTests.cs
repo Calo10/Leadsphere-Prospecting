@@ -135,7 +135,7 @@ public class HybridResearchTests
         using var _ = DiscoveryBillingScope.Begin(Guid.NewGuid(), Guid.NewGuid(), "test", null);
         DiscoveryBillingScope.Current!.ResearchQueryBudget = 10;
 
-        var batch = await grounded.NextBatchAsync(new SearchRecord { Id = Guid.NewGuid(), OrgId = Guid.NewGuid(), ProfileDescription = "nearshore software" }, null, 5, new HashSet<string>(), default);
+        var batch = await grounded.NextBatchAsync(new SearchRecord { Id = Guid.NewGuid(), OrgId = Guid.NewGuid(), ProfileDescription = "nearshore software" }, null, 5, new HashSet<string>(), 100, default);
 
         batch.Leads.Select(l => l.Company.Domain).Should().BeEquivalentTo("acmesoft.com", "betalabs.io");
         batch.Leads.Should().OnlyContain(l => l.SourceUrl.StartsWith("https://"));
@@ -152,10 +152,10 @@ public class HybridResearchTests
         DiscoveryBillingScope.Current!.ResearchQueryBudget = 10;
         var m1 = new ScriptedModel();
         await new GroundedCompanyDiscovery(Provider(search, store), m1, store, Microsoft.Extensions.Options.Options.Create(new ResearchOptions()), NullLogger<GroundedCompanyDiscovery>.Instance)
-            .NextBatchAsync(rec, null, 3, new HashSet<string>(), default);
+            .NextBatchAsync(rec, null, 3, new HashSet<string>(), 100, default);
         var m2 = new ScriptedModel();
         await new GroundedCompanyDiscovery(Provider(search, store), m2, store, Microsoft.Extensions.Options.Options.Create(new ResearchOptions()), NullLogger<GroundedCompanyDiscovery>.Instance)
-            .NextBatchAsync(rec, null, 3, new HashSet<string>(), default);
+            .NextBatchAsync(rec, null, 3, new HashSet<string>(), 100, default);
 
         m1.Ops.Should().Contain("ai_queries");
         m2.Ops.Should().NotContain("ai_queries");

@@ -183,15 +183,10 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             List<SynthesizedLead> leads;
             if (hybridOn)
             {
-                if ((rscope?.ResearchQueriesUsed ?? 0) >= discoveryQueryCap)
-                {
-                    researchLimitation = "search_budget_exhausted";
-                    break;
-                }
                 LeadSphere.Discovery.Function.Research.GroundedBatch gb;
                 try
                 {
-                    gb = await _grounded!.NextBatchAsync(search, searchContext, askFor, seenDomains, cancellationToken);
+                    gb = await _grounded!.NextBatchAsync(search, searchContext, askFor, seenDomains, discoveryQueryCap, cancellationToken);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException and not Nexa.Billing.Client.BillingDeniedException)
                 {

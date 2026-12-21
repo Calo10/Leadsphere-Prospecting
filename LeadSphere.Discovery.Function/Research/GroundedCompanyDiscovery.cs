@@ -22,7 +22,7 @@ public sealed class GroundedBatch
 public interface IGroundedCompanyDiscovery
 {
     /// <summary>Next batch of companies supported by real provider results (domain = the result's own domain; the model never supplies it).</summary>
-    Task<GroundedBatch> NextBatchAsync(SearchRecord search, WebSearchContext? context, int wanted, ISet<string> seenDomains, CancellationToken ct);
+    Task<GroundedBatch> NextBatchAsync(SearchRecord search, WebSearchContext? context, int wanted, ISet<string> seenDomains, int maxRequests, CancellationToken ct);
 }
 
 /// <summary>
@@ -55,7 +55,7 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
         _logger = logger;
     }
 
-    public async Task<GroundedBatch> NextBatchAsync(SearchRecord search, WebSearchContext? context, int wanted, ISet<string> seenDomains, CancellationToken ct)
+    public async Task<GroundedBatch> NextBatchAsync(SearchRecord search, WebSearchContext? context, int wanted, ISet<string> seenDomains, int maxRequests, CancellationToken ct)
     {
         var batch = new GroundedBatch();
         var scope = DiscoveryBillingScope.Current;
@@ -67,6 +67,7 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
         var poolTarget = wanted * 2;
         while (_pool.Count < poolTarget && !ct.IsCancellationRequested)
         {
+            if ((scope?.ResearchQueriesUsed ?? 0) >= maxRequests) { batch.Limitation = "search_budget_exhausted"; break; }
             var q = _plan.FirstOrDefault(p => !p.Done);
             if (q is null) { batch.Limitation = "queries_exhausted"; break; }
             var ctx = new WebSearchContext { Location = context?.Location, CountryCode = context?.CountryCode ?? "us", Language = context?.Language ?? "en", Start = q.Page == 0 ? null : q.Page * _options.ResultsPerQuery };
