@@ -43,8 +43,12 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         ILogger<AiPoweredDiscoveryService> logger,
         LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? meter = null,
         IDiscoveryJobRepository? jobs = null,
-        IAiContactDiscoveryService? contactDiscovery = null)
+        IAiContactDiscoveryService? contactDiscovery = null,
+        LeadSphere.Discovery.Function.Research.IGroundedCompanyDiscovery? grounded = null,
+        IOptions<LeadSphere.Discovery.Function.Research.ResearchOptions>? research = null)
     {
+        _grounded = grounded;
+        _research = research?.Value ?? new LeadSphere.Discovery.Function.Research.ResearchOptions();
         _contactDiscovery = contactDiscovery;
         _meter = meter;
         _jobs = jobs;
@@ -59,6 +63,8 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
     private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? _meter;
     private readonly IDiscoveryJobRepository? _jobs;
     private readonly IAiContactDiscoveryService? _contactDiscovery;
+    private readonly LeadSphere.Discovery.Function.Research.IGroundedCompanyDiscovery? _grounded;
+    private readonly LeadSphere.Discovery.Function.Research.ResearchOptions _research;
 
     public async Task<(int CompaniesInserted, int ContactsInserted)> RunAsync(
         DiscoveryJobMessage message,
@@ -105,6 +111,17 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             minTarget,
             batchSize,
             maxBatches);
+
+        // Hybrid research: companies come from real provider results (SerpAPI) classified by the model; the model alone is never a source of facts.
+        var hybridOn = _grounded is not null && _research.HybridEnabled && !isPretest;
+        string? researchLimitation = null;
+        var rscope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current;
+        if (hybridOn && rscope is not null && rscope.ResearchQueryBudget is null)
+        {
+            var depth = rscope.MaxCompanies ?? minTarget;
+            rscope.ResearchQueryBudget = Math.Min(Math.Max(1, _research.MaxQueriesPerSearch), (int)Math.Ceiling(depth * _research.QueriesPerDepthCompany));
+        }
+        var discoveryQueryCap = rscope?.ResearchQueryBudget is { } rb ? (int)Math.Ceiling(rb * _research.DiscoveryShare) : int.MaxValue;
 
         async Task ReportStageAsync(string stage)
         {
@@ -164,6 +181,33 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 }
             }
             List<SynthesizedLead> leads;
+            if (hybridOn)
+            {
+                if ((rscope?.ResearchQueriesUsed ?? 0) >= discoveryQueryCap)
+                {
+                    researchLimitation = "search_budget_exhausted";
+                    break;
+                }
+                LeadSphere.Discovery.Function.Research.GroundedBatch gb;
+                try
+                {
+                    gb = await _grounded!.NextBatchAsync(search, searchContext, askFor, seenDomains, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not Nexa.Billing.Client.BillingDeniedException)
+                {
+                    _logger.LogWarning(ex, "AIPoweredSearch {SearchId} grounded research failed", search.Id);
+                    researchLimitation = "provider_unavailable";
+                    break;
+                }
+                await ReportStageAsync(JobStages.VerifyingCompanies);
+                leads = gb.Leads.Select(g => new SynthesizedLead
+                {
+                    Company = g.Company, SourceUrl = g.SourceUrl, FitScore = g.Fit, ConfidenceScore = 0.8, AiSummary = g.Summary, BuySignal = g.BuySignal,
+                }).ToList();
+                if (gb.Limitation is not null) researchLimitation = gb.Limitation;
+                if (leads.Count == 0) break;
+            }
+            else
             try
             {
                 var (first, outcome) = await ResearchBatchAsync(
@@ -330,7 +374,11 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             contactsPending = 0;
             contactsInserted += await RunContactStageAsync(leftovers.Select(c => new ContactTarget(c.Id, c.Name, c.Domain, c.FitScore, c.BuySignal, c.AiSummary, null, null)).ToList());
         }
-        await ReportStageAsync(contactDenied || contactsPending > 0 ? JobStages.PartiallyCompleted : JobStages.Completed);
+        var limited = researchLimitation is not null && researchLimitation != "queries_exhausted" && companiesInserted < minTarget;
+        await ReportStageAsync(contactDenied || contactsPending > 0 || limited ? JobStages.PartiallyCompleted : JobStages.Completed);
+        if (researchLimitation is not null)
+            _logger.LogInformation("AIPoweredSearch {SearchId} research limitation: {Limitation}; {Requests} billable requests, {Hits} cache hits",
+                search.Id, researchLimitation, rscope?.ResearchQueriesUsed ?? 0, rscope?.ResearchCacheHits ?? 0);
 
         _logger.LogInformation(
             "AIPoweredSearch {SearchId} finished model-only research: {Companies} companies, {Contacts} contacts (target {Target}); recoveries {Recoveries}, last outcome {Outcome}",
@@ -341,7 +389,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             recoveries,
             lastOutcome);
 
-        if (!isPretest && companiesInserted == 0)
+        if (!isPretest && companiesInserted == 0 && researchLimitation is null)
         {
             throw new InvalidOperationException(
                 "AIPoweredSearch inserted 0 companies from leadsphere-discovery. Check OpenAI deployment/config and the search profile.");

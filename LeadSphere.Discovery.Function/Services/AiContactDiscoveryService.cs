@@ -18,6 +18,7 @@ public sealed record ContactStageResult(int Processed, int WithContacts, int Con
 
 public static class JobStages
 {
+    public const string VerifyingCompanies = "verifying_companies";
     public const string DiscoveringCompanies = "discovering_companies";
     public const string FindingDecisionMakers = "finding_decision_makers";
     public const string CalculatingFit = "calculating_fit";
@@ -49,6 +50,8 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
     private readonly OpenAiOptions _openAi;
     private readonly AIPoweredSearchOptions _options;
     private readonly IDiscoveryAiMeter? _meter;
+    private readonly LeadSphere.Discovery.Function.Research.IResearchProvider? _research;
+    private readonly LeadSphere.Discovery.Function.Research.ResearchOptions _researchOptions;
     private readonly ILogger<AiContactDiscoveryService> _logger;
 
     public AiContactDiscoveryService(
@@ -60,8 +63,12 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
         IOptions<OpenAiOptions> openAi,
         IOptions<AIPoweredSearchOptions> options,
         ILogger<AiContactDiscoveryService> logger,
-        IDiscoveryAiMeter? meter = null)
+        IDiscoveryAiMeter? meter = null,
+        LeadSphere.Discovery.Function.Research.IResearchProvider? research = null,
+        IOptions<LeadSphere.Discovery.Function.Research.ResearchOptions>? researchOptions = null)
     {
+        _research = research;
+        _researchOptions = researchOptions?.Value ?? new LeadSphere.Discovery.Function.Research.ResearchOptions();
         _collector = collector;
         _companies = companies;
         _contacts = contacts;
@@ -167,6 +174,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
         await reportStage(JobStages.CalculatingFit);
         var prepared = collected.Select(c => (c, contacts: Prepare(c, search, profile))).ToList();
         await reportStage(JobStages.EnrichingContacts);
+        await LookupLinkedInAsync(prepared.SelectMany(p => p.contacts.Select(ct => (company: p.c.Target, contact: ct))).ToList(), locationHint, cancellationToken);
         var inserted = 0;
         var withContacts = 0;
         foreach (var (c, list) in prepared)
@@ -197,6 +205,36 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
 
         var pending = targets.Count - collected.Count;
         return new ContactStageResult(collected.Count, withContacts, inserted, pending, denied);
+    }
+
+    /// <summary>
+    /// Selective enrichment: only the best-fitting contacts without a LinkedIn profile get ONE provider request each, within the search's research budget.
+    /// A result is accepted only when its title carries the person's full name and the company; it is then marked "search_result", never "published".
+    /// </summary>
+    private async Task LookupLinkedInAsync(List<(ContactTarget company, AiContactData contact)> items, string? locationHint, CancellationToken ct)
+    {
+        if (_research is null || !_researchOptions.HybridEnabled) return;
+        var scope = DiscoveryBillingScope.Current;
+        var candidates = items
+            .Where(i => string.IsNullOrWhiteSpace(i.contact.LinkedInUrl) && (i.contact.Provenance?.FitScore100 ?? 0) >= _researchOptions.LinkedInLookupMinFit)
+            .OrderByDescending(i => i.contact.Provenance!.FitScore100)
+            .Take(_researchOptions.LinkedInLookupsPerSearch);
+        foreach (var (company, contact) in candidates)
+        {
+            if (ct.IsCancellationRequested || scope?.ResearchBudgetExhausted == true) break;
+            try
+            {
+                var set = await _research.SearchAsync($"\"{contact.FullName}\" \"{company.Name}\" site:linkedin.com/in", new WebSearchContext { CountryCode = "us", Language = "en" }, ct);
+                if (set.Limitation is not null) break;
+                var url = LinkedInLookup.Match(set.Results, contact.FullName!, company.Name, company.Domain);
+                if (url is null) continue;
+                contact.LinkedInUrl = url;
+                contact.Provenance!.LinkedInStatus = "search_result";
+                contact.Provenance.Confidence = Math.Min(0.95, contact.Provenance.Confidence + 0.05);
+            }
+            catch (BillingDeniedException) { break; }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "LinkedIn lookup failed for {Company}", company.Name); }
+        }
     }
 
     private async Task<Collected?> CollectAsync(ContactTarget target, SearchRecord search, RoleProfile profile, CancellationToken ct)
@@ -423,4 +461,31 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
         var end = t.LastIndexOf("```", StringComparison.Ordinal);
         return (end >= 0 ? t[..end] : t).Trim();
     }
+}
+
+
+/// <summary>Accepts a LinkedIn profile from search results only when its title shows the person's full name and the company.</summary>
+public static class LinkedInLookup
+{
+    public static string? Match(IEnumerable<WebSearchResult> results, string fullName, string companyName, string domain)
+    {
+        var nameTokens = Tokens(fullName);
+        if (nameTokens.Length < 2) return null;
+        var companyTokens = Tokens(companyName).Where(t => t.Length >= 3).ToArray();
+        var label = Tokens(domain.Split('.')[0]).FirstOrDefault();
+        foreach (var r in results)
+        {
+            var url = LinkedInContactUrl.NormalizePersonal(r.Url);
+            if (url is null) continue;
+            var text = " " + string.Join(' ', Tokens((r.Title ?? "") + " " + (r.Snippet ?? ""))) + " ";
+            var title = " " + string.Join(' ', Tokens(r.Title ?? "")) + " ";
+            if (!nameTokens.All(t => title.Contains(" " + t + " "))) continue;
+            var companyHit = (companyTokens.Length > 0 && companyTokens.Any(t => text.Contains(" " + t + " "))) || (label is { Length: >= 4 } && text.Contains(label));
+            if (companyHit) return url;
+        }
+        return null;
+    }
+
+    private static string[] Tokens(string value) =>
+        System.Text.RegularExpressions.Regex.Split(ContactFitScorer.Normalize(value), @"[^a-z0-9]+").Where(t => t.Length > 0).ToArray();
 }
