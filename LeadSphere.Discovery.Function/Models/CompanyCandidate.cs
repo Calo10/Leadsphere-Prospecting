@@ -38,6 +38,8 @@ public sealed class AiExtractionResult
     public double? FitScore { get; set; }
     public double? ConfidenceScore { get; set; }
     public string? AiSummary { get; set; }
+    /// <summary>Why the company is a prospect now (AI Search research); used by the contact Fit Score rubric.</summary>
+    public string? BuySignal { get; set; }
 }
 
 public sealed class AiCompanyData
@@ -63,4 +65,29 @@ public sealed class AiContactData
     public string? LinkedInUrl { get; set; }
     public double? FitScore { get; set; }
     public string? AiSummary { get; set; }
+    /// <summary>Evidence-backed discovery details (AI Search only): where each data point comes from and how it was verified.</summary>
+    public ContactProvenance? Provenance { get; set; }
+}
+
+/// <summary>
+/// Source and verification state of an individual contact found by AI Search. Every field here is derived from text actually fetched from the
+/// company's own site (never generated): <c>published</c> = present on a public company page, <c>unavailable</c> = not found.
+/// Nothing is ever <c>inferred</c> from email patterns.
+/// </summary>
+public sealed class ContactProvenance
+{
+    public string Evidence { get; set; } = string.Empty;
+    public string SourceUrl { get; set; } = string.Empty;
+    public string? Department { get; set; }
+    public string? Seniority { get; set; }
+    public string? Location { get; set; }
+    public string EmailStatus { get; set; } = "unavailable";
+    public string PhoneStatus { get; set; } = "unavailable";
+    public string LinkedInStatus { get; set; } = "unavailable";
+    /// <summary>Contact Fit Score on a 0-100 scale (rubric in <c>ContactFitScorer</c>); <see cref="AiContactData.FitScore"/> carries the same value as 0-1.</summary>
+    public int FitScore100 { get; set; }
+    public string FitReason { get; set; } = string.Empty;
+    /// <summary>Data confidence 0-1: how well the record is supported by its source (independent of the Fit Score).</summary>
+    public double Confidence { get; set; }
+    public DateTimeOffset VerifiedAt { get; set; }
 }

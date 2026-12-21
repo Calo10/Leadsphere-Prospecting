@@ -42,8 +42,10 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         IOptions<AIPoweredSearchOptions> options,
         ILogger<AiPoweredDiscoveryService> logger,
         LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? meter = null,
-        IDiscoveryJobRepository? jobs = null)
+        IDiscoveryJobRepository? jobs = null,
+        IAiContactDiscoveryService? contactDiscovery = null)
     {
+        _contactDiscovery = contactDiscovery;
         _meter = meter;
         _jobs = jobs;
         _companies = companies;
@@ -56,6 +58,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
     private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? _meter;
     private readonly IDiscoveryJobRepository? _jobs;
+    private readonly IAiContactDiscoveryService? _contactDiscovery;
 
     public async Task<(int CompaniesInserted, int ContactsInserted)> RunAsync(
         DiscoveryJobMessage message,
@@ -90,6 +93,11 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         var maxRecoveries = Math.Max(0, _options.MaxRecoveryCalls);
         var lastOutcome = ResearchOutcome.Ok;
         var capacityReached = false;
+        // Individual contacts: found from each company's own public pages after the company is stored (see AiContactDiscoveryService).
+        var contactStageOn = _options.EnableContactDiscovery && _contactDiscovery is not null;
+        RoleProfile? roleProfile = null;
+        var contactsPending = 0;
+        var contactDenied = false;
 
         _logger.LogInformation(
             "AIPoweredSearch {SearchId} model-only research: target {Target}, batchSize {BatchSize}, maxBatches {MaxBatches}",
@@ -98,12 +106,50 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             batchSize,
             maxBatches);
 
+        async Task ReportStageAsync(string stage)
+        {
+            if (_jobs is null || isPretest) return;
+            try { await _jobs.SetStageAsync(message.OrgId, message.JobId, stage, cancellationToken); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "Could not record stage {Stage}", stage); }
+        }
+
+        async Task<int> RunContactStageAsync(IReadOnlyList<ContactTarget> targets)
+        {
+            if (!contactStageOn || contactDenied || targets.Count == 0) return 0;
+            try
+            {
+                roleProfile ??= await _contactDiscovery!.BuildRoleProfileAsync(search, cancellationToken);
+                var result = await _contactDiscovery!.DiscoverAsync(message, search, targets, roleProfile, locationHint, ReportStageAsync,
+                    async () => await tryAbort(message, companiesInserted, contactsInserted, cancellationToken), cancellationToken);
+                contactsPending += result.StillPending;
+                if (result.Denied) contactDenied = true;
+                _logger.LogInformation(
+                    "AIPoweredSearch {SearchId} contacts: {Processed}/{Targets} companies researched, {With} with contacts, {Contacts} contacts stored, {Pending} pending",
+                    search.Id, result.Processed, targets.Count, result.WithContacts, result.ContactsInserted, result.StillPending);
+                return result.ContactsInserted;
+            }
+            catch (Nexa.Billing.Client.BillingDeniedException)
+            {
+                contactDenied = true; // contacts stop; the companies already stored are kept (partially completed)
+                return 0;
+            }
+        }
+
+        // Resume: companies stored by an earlier delivery of this job whose contact discovery never finished.
+        if (contactStageOn && !isPretest)
+        {
+            var carried = await _companies.GetPendingContactCompaniesAsync(message.OrgId, message.SearchId, cancellationToken);
+            if (carried.Count > 0)
+                contactsInserted += await RunContactStageAsync(carried.Select(c => new ContactTarget(c.Id, c.Name, c.Domain, c.FitScore, c.BuySignal, c.AiSummary, null, null)).ToList());
+        }
+
         for (var batch = 1; batch <= maxBatches && companiesInserted < maxCompanies; batch++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (await tryAbort(message, companiesInserted, contactsInserted, cancellationToken))
                 return (companiesInserted, contactsInserted);
 
+            await ReportStageAsync(JobStages.DiscoveringCompanies);
             var remaining = maxCompanies - companiesInserted;
             var askFor = Math.Min(batchSize, remaining);
             // Search depth (Enforced): companies analyzed by the whole logical search, redeliveries included. Never exceeded by a batch.
@@ -181,6 +227,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             }
 
             var insertedThisBatch = 0;
+            var batchTargets = new List<ContactTarget>();
             foreach (var lead in leads)
             {
                 if (companiesInserted >= maxCompanies)
@@ -225,7 +272,8 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                         Contacts = [],
                         FitScore = lead.FitScore,
                         ConfidenceScore = lead.ConfidenceScore,
-                        AiSummary = lead.AiSummary
+                        AiSummary = lead.AiSummary,
+                        BuySignal = lead.BuySignal
                     },
                     emptyEnrichment,
                     scope?.ProspectLimit,
@@ -239,30 +287,13 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 companiesInserted++;
                 insertedThisBatch++;
 
-                if (!string.IsNullOrWhiteSpace(lead.Email) || !string.IsNullOrWhiteSpace(lead.Phone))
-                {
-                    var contact = new AiContactData
-                    {
-                        FullName = lead.Company.Name,
-                        FirstName = lead.Company.Name,
-                        Email = lead.Email,
-                        Phone = lead.Phone,
-                        JobTitle = "Company contact",
-                        AiSummary = lead.BuySignal
-                    };
-                    var inserted = await _contacts.InsertAsync(
-                        message.OrgId,
-                        message.SearchId,
-                        companyId,
-                        contact,
-                        emailValidation: null,
-                        locationHint,
-                        companyLinkedInUrl: null,
-                        cancellationToken);
-                    if (inserted)
-                        contactsInserted++;
-                }
+                // A generic company inbox or switchboard is a company channel, never an individual prospect: it is kept in the company's
+                // metadata (status "unverified" until the site shows it) instead of a fake "Company contact" row.
+                if (!string.IsNullOrWhiteSpace(lead.Company.Domain))
+                    batchTargets.Add(new ContactTarget(companyId, lead.Company.Name, lead.Company.Domain!, lead.FitScore, lead.BuySignal, lead.AiSummary, lead.Email, lead.Phone));
             }
+
+            contactsInserted += await RunContactStageAsync(batchTargets);
 
             if (capacityReached)
             {
@@ -291,6 +322,15 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             if (companiesInserted >= minTarget)
                 break;
         }
+
+        // Companies the time budget or a transient failure left without a verdict get one more pass before the search ends.
+        if (contactStageOn && !contactDenied)
+        {
+            var leftovers = await _companies.GetPendingContactCompaniesAsync(message.OrgId, message.SearchId, cancellationToken);
+            contactsPending = 0;
+            contactsInserted += await RunContactStageAsync(leftovers.Select(c => new ContactTarget(c.Id, c.Name, c.Domain, c.FitScore, c.BuySignal, c.AiSummary, null, null)).ToList());
+        }
+        await ReportStageAsync(contactDenied || contactsPending > 0 ? JobStages.PartiallyCompleted : JobStages.Completed);
 
         _logger.LogInformation(
             "AIPoweredSearch {SearchId} finished model-only research: {Companies} companies, {Contacts} contacts (target {Target}); recoveries {Recoveries}, last outcome {Outcome}",

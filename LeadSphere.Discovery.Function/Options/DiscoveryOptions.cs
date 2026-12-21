@@ -115,4 +115,16 @@ public sealed class AIPoweredSearchOptions
     public int MaxStaleBatches { get; set; } = 6;
     /// <summary>Extra research calls allowed per search to recover truncated, unparseable, failed or empty batches (one per batch at most).</summary>
     public int MaxRecoveryCalls { get; set; } = 6;
+
+    /// <summary>Find individual decision-makers (evidence from the company's own public pages) for every company AI Search stores.</summary>
+    public bool EnableContactDiscovery { get; set; } = true;
+    /// <summary>Companies researched for contacts at the same time (each one fetches a handful of pages and makes one model call).</summary>
+    public int ContactDiscoveryConcurrency { get; set; } = 4;
+    public int ContactMaxPagesPerCompany { get; set; } = 8;
+    public int ContactMaxEvidenceChars { get; set; } = 14000;
+    public int MaxContactsPerCompany { get; set; } = 10;
+    /// <summary>Contacts below this Fit Score (0-100) are not stored.</summary>
+    public int MinContactFitScore { get; set; } = 20;
+    /// <summary>Soft time budget of the contact stage per research batch; companies not reached stay pending and are reported as partial.</summary>
+    public int ContactStageBudgetSeconds { get; set; } = 240;
 }

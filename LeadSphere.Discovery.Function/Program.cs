@@ -49,6 +49,8 @@ var host = new HostBuilder()
         services.AddScoped<ILogoResolutionService, LogoResolutionService>();
         services.AddScoped<IEmailValidationService, EmailValidationService>();
         services.AddScoped<IOpenAiExtractionService, OpenAiExtractionService>();
+        services.AddScoped<IContactEvidenceCollector, ContactEvidenceCollector>();
+        services.AddScoped<IAiContactDiscoveryService, AiContactDiscoveryService>();
         services.AddScoped<IAiPoweredDiscoveryService, AiPoweredDiscoveryService>();
         services.AddScoped<IDiscoveryService, DiscoveryService>();
 
@@ -61,6 +63,19 @@ var host = new HostBuilder()
         {
             client.Timeout = TimeSpan.FromSeconds(20);
         });
+
+        // Company sites named by the model: untrusted hosts. Connect only to public addresses (also on redirects).
+        services.AddHttpClient(LeadSphere.Discovery.Function.Services.ContactEvidenceCollector.HttpClientName, client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(15);
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                ConnectCallback = LeadSphere.Discovery.Function.Infrastructure.PublicHostGuard.ConnectAsync,
+                MaxAutomaticRedirections = 3,
+                AutomaticDecompression = System.Net.DecompressionMethods.All,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            });
 
         services.AddHttpClient("MarketData", client =>
         {

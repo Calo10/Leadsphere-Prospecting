@@ -64,7 +64,9 @@ public class AiPoweredDiscoveryServiceTests
             CancellationToken.None);
 
         companiesInserted.Should().BeGreaterThanOrEqualTo(3);
-        contactsInserted.Should().BeGreaterThanOrEqualTo(3);
+        // A generic company inbox is a company channel, never an individual contact: no fake "Company contact" rows.
+        contactsInserted.Should().Be(0);
+        contacts.Inserted.Should().BeEmpty();
         companies.Inserted.Should().HaveCountGreaterThanOrEqualTo(3);
         http.RequestCount.Should().BeGreaterThanOrEqualTo(1);
     }
@@ -172,6 +174,13 @@ public class AiPoweredDiscoveryServiceTests
 
         public Task<bool> ExistsByLinkedInAsync(Guid orgId, string linkedInUrl, CancellationToken cancellationToken)
             => Task.FromResult(false);
+
+        public Task<bool> InsertEvidenceContactAsync(Guid orgId, Guid searchId, Guid companyId, AiContactData contact, EmailValidationResult? emailValidation,
+            string? locationHint, CancellationToken cancellationToken)
+        {
+            Inserted?.Add(contact);
+            return Task.FromResult(true);
+        }
 
         public Task<bool> InsertAsync(
             Guid orgId,

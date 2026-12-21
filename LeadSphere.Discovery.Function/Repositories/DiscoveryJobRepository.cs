@@ -13,6 +13,8 @@ public interface IDiscoveryJobRepository
     Task<int> GetCompaniesAnalyzedAsync(Guid orgId, Guid jobId, CancellationToken cancellationToken) => Task.FromResult(0);
 
     Task SetCompaniesAnalyzedAsync(Guid orgId, Guid jobId, int analyzed, CancellationToken cancellationToken) => Task.CompletedTask;
+    /// <summary>Progress stage of the search (discovering_companies, finding_decision_makers, ...). Skipped on older schemas.</summary>
+    Task SetStageAsync(Guid orgId, Guid jobId, string stage, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 public sealed class DiscoveryJobRepository : IDiscoveryJobRepository
@@ -104,5 +106,14 @@ public sealed class DiscoveryJobRepository : IDiscoveryJobRepository
         }, cancellationToken: cancellationToken);
 
         await connection.ExecuteAsync(command);
+    }
+
+    // ls_discovery_jobs.stage is added by Leadsphere-Api (additive startup schema). Older schema: the stage is simply not recorded.
+    public async Task SetStageAsync(Guid orgId, Guid jobId, string stage, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        await connection.ExecuteAsync(new CommandDefinition(
+            "IF COL_LENGTH(N'dbo.ls_discovery_jobs', N'stage') IS NOT NULL EXEC sp_executesql N'UPDATE ls_discovery_jobs SET stage = @s WHERE org_id = @o AND id = @j AND status NOT IN (N''cancelled'', N''failed'')', N'@o UNIQUEIDENTIFIER, @j UNIQUEIDENTIFIER, @s NVARCHAR(40)', @o = @OrgId, @j = @JobId, @s = @Stage",
+            new { OrgId = orgId, JobId = jobId, Stage = stage }, cancellationToken: cancellationToken));
     }
 }
