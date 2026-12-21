@@ -205,6 +205,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
         // restricted to public addresses by PublicHostGuard.ConnectAsync.
         var evidence = await _collector.CollectAsync(target.Domain, ct);
         if (evidence.Blocked) return new Collected(target, evidence, [], "unsafe_host");
+        if (evidence.RobotsDisallowed) return new Collected(target, evidence, [], "robots_disallowed");
         if (evidence.IsEmpty) return new Collected(target, evidence, [], "no_public_pages");
 
         var proposed = await ProposeAsync(target, search, profile, evidence, ct);

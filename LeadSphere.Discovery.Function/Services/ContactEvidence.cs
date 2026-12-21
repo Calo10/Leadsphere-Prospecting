@@ -28,6 +28,9 @@ public sealed class CompanyEvidence
     /// <summary>True when the host was refused before any request (not a plain public DNS name).</summary>
     public bool Blocked { get; set; }
 
+    /// <summary>True when the site's robots.txt asks automated agents not to read it: nothing was fetched.</summary>
+    public bool RobotsDisallowed { get; set; }
+
     public bool IsEmpty => Pages.Count == 0;
     public string CombinedText => string.Join("\n\n", Pages.Select(p => $"[{p.Url}]\n{p.Text}"));
 }
@@ -77,22 +80,38 @@ public sealed class ContactEvidenceCollector : IContactEvidenceCollector
             return evidence;
         }
 
-        var baseUri = new Uri($"https://{domain.Trim().ToLowerInvariant()}/");
+        var host = domain.Trim().ToLowerInvariant();
+        var baseUri = new Uri($"https://{host}/");
         var maxPages = Math.Max(1, _options.ContactMaxPagesPerCompany);
         var maxChars = Math.Max(2000, _options.ContactMaxEvidenceChars);
         var fetched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new List<Uri>();
 
+        // Respect robots.txt (our crawler identifies itself as LeadSphereDiscoveryBot). Some sites only answer on www.
+        var robots = await FetchRobotsAsync(baseUri, cancellationToken);
+        if (!robots.IsAllowed("/"))
+        {
+            evidence.RobotsDisallowed = true;
+            return evidence;
+        }
+
         // Homepage first: it tells us which team/about pages this particular site really has.
         var home = await FetchAsync(baseUri, cancellationToken);
+        if (home is null && !host.StartsWith("www.", StringComparison.Ordinal))
+        {
+            var www = new Uri($"https://www.{host}/");
+            home = await FetchAsync(www, cancellationToken);
+            if (home is not null) baseUri = www;
+        }
         if (home is not null)
         {
+            baseUri = new Uri(home.Value.Uri.GetLeftPart(UriPartial.Authority) + "/");
             Absorb(evidence, home.Value.Uri, home.Value.Html);
             fetched.Add(Key(home.Value.Uri));
-            queue.AddRange(DiscoverNavLinks(home.Value.Html, home.Value.Uri).Take(4));
+            queue.AddRange(DiscoverNavLinks(home.Value.Html, home.Value.Uri).Where(u => robots.IsAllowed(u.AbsolutePath)).Take(4));
         }
         foreach (var path in StaticPaths)
-            queue.Add(new Uri(baseUri, path));
+            if (robots.IsAllowed(path)) queue.Add(new Uri(baseUri, path));
 
         var targets = queue.Where(u => fetched.Add(Key(u))).Take(maxPages * 3).ToList();
         using var gate = new SemaphoreSlim(3);
@@ -126,6 +145,26 @@ public sealed class ContactEvidenceCollector : IContactEvidenceCollector
         _logger.LogDebug("Contact evidence for {Domain}: {Pages} pages, {Emails} emails, {Phones} phones, {LinkedIn} LinkedIn links",
             domain, evidence.Pages.Count, evidence.Emails.Count, evidence.Phones.Count, evidence.LinkedIn.Count);
         return evidence;
+    }
+
+    private async Task<RobotsRules> FetchRobotsAsync(Uri baseUri, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var client = _httpClientFactory.CreateClient(HttpClientName);
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "/robots.txt"));
+            request.Headers.TryAddWithoutValidation("User-Agent", "LeadSphereDiscoveryBot/1.0");
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength is > 500_000) return RobotsRules.AllowAll;
+            var type = response.Content.Headers.ContentType?.MediaType ?? "text/plain";
+            if (type.Contains("html", StringComparison.OrdinalIgnoreCase)) return RobotsRules.AllowAll;
+            return RobotsRules.Parse(await response.Content.ReadAsStringAsync(cancellationToken), "leadspherediscoverybot");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException)
+        {
+            if (cancellationToken.IsCancellationRequested) throw;
+            return RobotsRules.AllowAll;
+        }
     }
 
     private static string BareHost(string host) => host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? host[4..] : host;
@@ -233,5 +272,56 @@ public sealed class ContactEvidenceCollector : IContactEvidenceCollector
             sb.AppendLine(line);
         }
         return sb.ToString().Trim();
+    }
+}
+
+/// <summary>Minimal robots.txt reader: the group for our agent (else "*"), longest matching Allow/Disallow wins.</summary>
+public sealed class RobotsRules
+{
+    private readonly List<(string Path, bool Allow)> _rules;
+    private RobotsRules(List<(string, bool)> rules) => _rules = rules;
+    public static RobotsRules AllowAll { get; } = new([]);
+
+    public static RobotsRules Parse(string text, string agent)
+    {
+        var groups = new List<(List<string> Agents, List<(string, bool)> Rules)>();
+        List<string>? currentAgents = null;
+        var lastWasAgent = false;
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.Split('#')[0].Trim();
+            var idx = line.IndexOf(':');
+            if (idx <= 0) continue;
+            var key = line[..idx].Trim().ToLowerInvariant();
+            var value = line[(idx + 1)..].Trim();
+            if (key == "user-agent")
+            {
+                if (!lastWasAgent || currentAgents is null) { currentAgents = []; groups.Add((currentAgents, [])); }
+                currentAgents.Add(value.ToLowerInvariant());
+                lastWasAgent = true;
+            }
+            else if ((key == "disallow" || key == "allow") && currentAgents is not null)
+            {
+                lastWasAgent = false;
+                if (value.Length > 0) groups[^1].Rules.Add((value, key == "allow"));
+            }
+            else lastWasAgent = false;
+        }
+        var own = groups.Where(g => g.Agents.Any(a => a != "*" && agent.Contains(a))).SelectMany(g => g.Rules).ToList();
+        var chosen = own.Count > 0 ? own : groups.Where(g => g.Agents.Contains("*")).SelectMany(g => g.Rules).ToList();
+        return new RobotsRules(chosen);
+    }
+
+    public bool IsAllowed(string path)
+    {
+        if (string.IsNullOrEmpty(path)) path = "/";
+        (string Path, bool Allow)? best = null;
+        foreach (var rule in _rules)
+        {
+            var p = rule.Path.TrimEnd('*');
+            var matches = p.EndsWith('$') ? path == p.TrimEnd('$') : path.StartsWith(p, StringComparison.Ordinal);
+            if (matches && (best is null || p.Length > best.Value.Path.TrimEnd('*').Length || (p.Length == best.Value.Path.TrimEnd('*').Length && rule.Allow))) best = rule;
+        }
+        return best is null || best.Value.Allow;
     }
 }

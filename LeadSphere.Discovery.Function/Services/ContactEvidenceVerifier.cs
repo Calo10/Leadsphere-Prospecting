@@ -62,11 +62,13 @@ public static class ContactEvidenceVerifier
                 // The title (all its significant words) must sit next to the name in the same page.
                 if (!titleTokens.All(t => around.Contains(t, StringComparison.Ordinal))) continue;
 
-                var rawFrom = map[from];
-                var rawTo = map[Math.Min(map.Length - 1, to - 1)] + 1;
+                // Quote = the name plus what follows it up to the title (small margin), not the whole neighbourhood.
+                var quoteTo = Math.Min(norm.Length, at + nameNorm.Length + Math.Min(Window, title.Length + 70));
+                var rawFrom = map[Math.Max(0, at - 25)];
+                var rawTo = map[Math.Min(map.Length - 1, quoteTo - 1)] + 1;
                 var raw = page.Text[rawFrom..Math.Min(page.Text.Length, rawTo)];
                 var quote = Regex.Replace(raw, @"\s+", " ").Trim();
-                if (quote.Length > 360) quote = quote[..360];
+                if (quote.Length > 300) quote = quote[..300];
 
                 var email = VerifyEmail(proposed.Email, nameTokens, evidence);
                 var phone = VerifyPhone(proposed.Phone, norm[at..Math.Min(norm.Length, at + nameNorm.Length + 140)]);

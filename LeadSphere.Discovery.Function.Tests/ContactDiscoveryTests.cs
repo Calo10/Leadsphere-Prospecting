@@ -442,3 +442,24 @@ public class AiContactDiscoveryServiceTests
         AiContactDiscoveryService.Parse("garbage").Should().BeEmpty();
     }
 }
+
+public class RobotsRulesTests
+{
+    [Fact]
+    public void Our_agent_group_wins_and_longest_match_decides()
+    {
+        var r = RobotsRules.Parse("User-agent: *\nDisallow: /\n\nUser-agent: LeadSphereDiscoveryBot\nDisallow: /private\nAllow: /private/team\n", "leadspherediscoverybot");
+        r.IsAllowed("/").Should().BeTrue();
+        r.IsAllowed("/team").Should().BeTrue();
+        r.IsAllowed("/private/x").Should().BeFalse();
+        r.IsAllowed("/private/team").Should().BeTrue();
+    }
+
+    [Fact]
+    public void A_wildcard_disallow_all_blocks_everything_and_empty_means_allow()
+    {
+        RobotsRules.Parse("User-agent: *\nDisallow: /\n", "leadspherediscoverybot").IsAllowed("/team").Should().BeFalse();
+        RobotsRules.Parse("User-agent: *\nDisallow:\n", "leadspherediscoverybot").IsAllowed("/team").Should().BeTrue();
+        RobotsRules.AllowAll.IsAllowed("/anything").Should().BeTrue();
+    }
+}
