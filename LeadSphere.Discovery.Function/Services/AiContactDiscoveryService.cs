@@ -338,8 +338,9 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                 },
             });
         }
-        // Probable emails: only from a pattern the company itself published for an identified person, one address per person, labelled "inferred".
+        // Probable emails: from the company's own published pattern, else (AssumeEmailPattern) the most common one; one address per person, always labelled "inferred".
         var pattern = EmailPatternInference.Observe(verified.Where(v => v.Email is not null).Select(v => (v.FullName, v.Email!)), c.Target.Domain);
+        if (pattern is null && _researchOptions.AssumeEmailPattern) pattern = EmailPatternInference.Assume();
         if (pattern is not null)
             foreach (var contact in result.Where(r => string.IsNullOrWhiteSpace(r.Email)))
             {
@@ -351,7 +352,22 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                 contact.Provenance.EmailStatus = "inferred";
             }
 
+        ApplyPhoneFallback(result, c);
+
         return result.OrderByDescending(x => x.Provenance!.FitScore100).ThenByDescending(x => x.Provenance!.Confidence).Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
+    }
+
+    /// <summary>Company main line for people with no direct number: labelled "company" (never "direct").</summary>
+    private void ApplyPhoneFallback(List<AiContactData> contacts, Collected c)
+    {
+        if (!_researchOptions.CompanyPhoneFallback) return;
+        var line = c.Evidence.Phones.Values.FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(line)) return;
+        foreach (var contact in contacts.Where(r => string.IsNullOrWhiteSpace(r.Phone)))
+        {
+            contact.Phone = line;
+            if (contact.Provenance is not null) contact.Provenance.PhoneStatus = "company";
+        }
     }
 
     /// <summary>Builds this search's contacts from previously verified public intelligence. Only the Fit Score is search-specific; evidence, channels and their classes are as verified at the source.</summary>
@@ -384,6 +400,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                 },
             });
         }
+        ApplyPhoneFallback(result, c);
         return result.OrderByDescending(x => x.Provenance!.FitScore100).Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
     }
 

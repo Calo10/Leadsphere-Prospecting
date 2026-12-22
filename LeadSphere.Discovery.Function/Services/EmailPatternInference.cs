@@ -53,6 +53,9 @@ public static class EmailPatternInference
         return new EmailPattern(ordered[0].Key, ordered[0].Value.Example, ordered[0].Value.Count);
     }
 
+    /// <summary>No pattern was published: the most common one (first.last), explicitly an assumption (Support 0, no example). Only ever shown as "inferred".</summary>
+    public static EmailPattern Assume() => new("first.last", "no published example; most common pattern", 0);
+
     /// <summary>The probable address of <paramref name="fullName"/> under <paramref name="pattern"/>, or null when the name cannot be split safely.</summary>
     public static string? Apply(EmailPattern pattern, string fullName, string domain)
     {
