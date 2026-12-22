@@ -32,7 +32,11 @@ public sealed class ResearchOptions
     public int GlobalHourlyLimit { get; set; } = 150;
     public int GlobalMonthlyLimit { get; set; } = 900;
     /// <summary>Selective LinkedIn lookups per contact (one billable request each) only for contacts at or above this fit (0-100).</summary>
-    public int LinkedInLookupMinFit { get; set; } = 70;
+    public int LinkedInLookupMinFit { get; set; } = 50;
     public int LinkedInLookupNamesPerQuery { get; set; } = 3;
-    public int LinkedInLookupsPerSearch { get; set; } = 15;
+    public int LinkedInLookupsPerSearch { get; set; } = 30;
+    /// <summary>When a company published no pattern, label the most common one (first.last@domain) as an "inferred" probable address (MX-checked, never outreach-eligible, never stored as the contact's email).</summary>
+    public bool AssumeEmailPattern { get; set; } = true;
+    /// <summary>A contact with no direct phone shows the company's main line (label "company line"); it is never presented as the person's direct number.</summary>
+    public bool CompanyPhoneFallback { get; set; } = true;
 }
