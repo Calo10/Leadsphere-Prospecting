@@ -68,6 +68,36 @@ public sealed class DiscoveryBillingScope
     /// <summary>Extra web-search calls granted to this job on top of the technical per-search budget (candidate pages needed for the depth).</summary>
     public int ExtraWebSearchCalls { get; set; }
 
+    // ── Research budget of this search (billable provider requests). Cache hits are free and never counted. ──
+    private int _researchUsed;
+    private int _researchGiven;
+    private int _researchCacheHits;
+    /// <summary>Max billable provider requests for this search; null = technical default only.</summary>
+    public int? ResearchQueryBudget { get; set; }
+    public int ResearchQueriesUsed => Volatile.Read(ref _researchUsed);
+    /// <summary>Local intelligence served without provider requests: candidates read and companies the relevance evaluation accepted.</summary>
+    public int LocalCandidates { get; set; }
+    public int LocalAccepted { get; set; }
+    public int ResearchCacheHits => Volatile.Read(ref _researchCacheHits);
+    public bool ResearchBudgetExhausted { get; private set; }
+    public int ResearchQueriesRemaining => ResearchQueryBudget is { } b ? Math.Max(0, b - ResearchQueriesUsed) : int.MaxValue;
+    public void NoteResearchCacheHit() => Interlocked.Increment(ref _researchCacheHits);
+
+    /// <summary>Takes one request of the search budget (atomic: concurrent stages cannot overshoot).</summary>
+    public bool TryTakeResearchQuery()
+    {
+        var used = Interlocked.Increment(ref _researchUsed);
+        if (ResearchQueryBudget is { } b && used > b)
+        {
+            Interlocked.Decrement(ref _researchUsed);
+            ResearchBudgetExhausted = true;
+            return false;
+        }
+        return true;
+    }
+
+    public void GiveBackResearchQuery() => Interlocked.Decrement(ref _researchUsed);
+
     /// <summary>True once an insert was refused because the stored-prospect capacity is full (reported as a billing restriction).</summary>
     public bool CapacityReached { get; private set; }
 

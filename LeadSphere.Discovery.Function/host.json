@@ -12,7 +12,8 @@
     "serviceBus": {
       "prefetchCount": 0,
       "autoCompleteMessages": false,
-      "maxConcurrentCalls": 2
+      "maxConcurrentCalls": 2,
+      "maxAutoLockRenewalDuration": "00:30:00"
     }
   }
 }

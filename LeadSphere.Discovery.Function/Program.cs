@@ -49,6 +49,17 @@ var host = new HostBuilder()
         services.AddScoped<ILogoResolutionService, LogoResolutionService>();
         services.AddScoped<IEmailValidationService, EmailValidationService>();
         services.AddScoped<IOpenAiExtractionService, OpenAiExtractionService>();
+        services.AddScoped<IContactEvidenceCollector, ContactEvidenceCollector>();
+        services.AddScoped<IAiContactDiscoveryService, AiContactDiscoveryService>();
+        services.AddOptions<LeadSphere.Discovery.Function.Research.ResearchOptions>().Bind(context.Configuration.GetSection(LeadSphere.Discovery.Function.Research.ResearchOptions.SectionName));
+        services.AddSingleton<LeadSphere.Discovery.Function.Research.IResearchStore, LeadSphere.Discovery.Function.Research.SqlResearchStore>();
+        services.AddScoped<LeadSphere.Discovery.Function.Research.IResearchProvider, LeadSphere.Discovery.Function.Research.SerpApiResearchProvider>();
+        services.AddScoped<LeadSphere.Discovery.Function.Research.IModelJsonClient, LeadSphere.Discovery.Function.Research.ModelJsonClient>();
+        services.AddOptions<LeadSphere.Discovery.Function.Intelligence.IntelOptions>().Bind(context.Configuration.GetSection("Intelligence"));
+        services.AddSingleton<LeadSphere.Discovery.Function.Intelligence.IIntelStore, LeadSphere.Discovery.Function.Intelligence.SqlIntelStore>();
+        services.AddScoped<LeadSphere.Discovery.Function.Intelligence.IIntelligence, LeadSphere.Discovery.Function.Intelligence.IntelligenceService>();
+        services.AddScoped<LeadSphere.Discovery.Function.Intelligence.IIntelRetention, LeadSphere.Discovery.Function.Intelligence.IntelRetentionService>();
+        services.AddScoped<LeadSphere.Discovery.Function.Research.IGroundedCompanyDiscovery, LeadSphere.Discovery.Function.Research.GroundedCompanyDiscovery>();
         services.AddScoped<IAiPoweredDiscoveryService, AiPoweredDiscoveryService>();
         services.AddScoped<IDiscoveryService, DiscoveryService>();
 
@@ -61,6 +72,19 @@ var host = new HostBuilder()
         {
             client.Timeout = TimeSpan.FromSeconds(20);
         });
+
+        // Company sites named by the model: untrusted hosts. Connect only to public addresses (also on redirects).
+        services.AddHttpClient(LeadSphere.Discovery.Function.Services.ContactEvidenceCollector.HttpClientName, client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(15);
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                ConnectCallback = LeadSphere.Discovery.Function.Infrastructure.PublicHostGuard.ConnectAsync,
+                MaxAutomaticRedirections = 3,
+                AutomaticDecompression = System.Net.DecompressionMethods.All,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            });
 
         services.AddHttpClient("MarketData", client =>
         {

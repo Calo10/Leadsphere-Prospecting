@@ -54,6 +54,10 @@ internal static class MetadataBuilder
         if (summary is not null)
             payload["aiSummary"] = summary;
 
+        var buySignal = ValueNormalizer.Text(extraction.BuySignal);
+        if (buySignal is not null)
+            payload["buySignal"] = buySignal;
+
         if (enrichment.EnrichmentSources.Count > 0)
             payload["enrichmentSources"] = enrichment.EnrichmentSources;
 
@@ -81,9 +85,29 @@ internal static class MetadataBuilder
     public static string? ForContact(
         EmailValidationResult? emailValidation,
         double? fitScore = null,
-        string? aiSummary = null)
+        string? aiSummary = null,
+        ContactProvenance? provenance = null)
     {
         var payload = new Dictionary<string, object?>();
+
+        if (provenance is not null)
+        {
+            // Contact Fit Score is 0-1 here (same field the API/UI already read); the 0-100 value and its rubric explanation sit next to it.
+            payload["source"] = "ai_search";
+            payload["fitScore100"] = provenance.FitScore100;
+            payload["fitReason"] = provenance.FitReason;
+            payload["confidence"] = Math.Round(provenance.Confidence, 2);
+            payload["evidence"] = new { quote = provenance.Evidence, url = provenance.SourceUrl };
+            payload["department"] = provenance.Department;
+            payload["seniority"] = provenance.Seniority;
+            payload["location"] = provenance.Location;
+            payload["dataStatus"] = new { email = provenance.EmailStatus, phone = provenance.PhoneStatus, linkedIn = provenance.LinkedInStatus };
+            if (provenance.InferredEmail is not null)
+                payload["inferredEmail"] = new { value = provenance.InferredEmail, pattern = provenance.EmailPattern, basis = provenance.EmailPatternExample };
+            // Automated outreach may use only an address found on a public page or individually verified; inferences and potential matches never qualify.
+            payload["outreachEligibleEmail"] = provenance.EmailStatus is "published" or "verified";
+            payload["verifiedAt"] = provenance.VerifiedAt;
+        }
 
         if (emailValidation is not null)
         {

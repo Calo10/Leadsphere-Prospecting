@@ -18,6 +18,13 @@ public interface IContactRepository
         string? locationHint,
         string? companyLinkedInUrl,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Stores an evidence-backed individual (AI Search). A named person with a verified title is a contact even without an email, phone or
+    /// LinkedIn profile: missing channels are shown as unavailable, never invented. Returns false for a duplicate.
+    /// </summary>
+    Task<bool> InsertEvidenceContactAsync(Guid orgId, Guid searchId, Guid companyId, AiContactData contact, EmailValidationResult? emailValidation,
+        string? locationHint, CancellationToken cancellationToken);
 }
 
 public sealed class ContactRepository : IContactRepository
@@ -105,5 +112,50 @@ public sealed class ContactRepository : IContactRepository
 
         await connection.ExecuteAsync(command);
         return true;
+    }
+
+    public async Task<bool> InsertEvidenceContactAsync(Guid orgId, Guid searchId, Guid companyId, AiContactData contact,
+        EmailValidationResult? emailValidation, string? locationHint, CancellationToken cancellationToken)
+    {
+        var fullName = ValueNormalizer.Text(contact.FullName);
+        if (fullName is null) return false;
+        var parts = fullName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var firstName = parts[0];
+        var lastName = parts.Length > 1 ? string.Join(' ', parts.Skip(1)) : null;
+        var email = ValueNormalizer.Text(contact.Email)?.ToLowerInvariant();
+        var phone = PhoneNormalizer.Normalize(contact.Phone, locationHint);
+        var linkedIn = LinkedInContactUrl.NormalizePersonal(contact.LinkedInUrl);
+
+        // One row per person per company/organization (the unique person is the LinkedIn profile, else the email, else the name at that company).
+        const string sql = @"
+            SET XACT_ABORT ON;
+            IF (@LinkedInUrl IS NOT NULL AND EXISTS (SELECT 1 FROM ls_contacts WHERE org_id = @OrgId AND linkedin_url = @LinkedInUrl))
+               OR (@Email IS NOT NULL AND EXISTS (SELECT 1 FROM ls_contacts WHERE org_id = @OrgId AND email = @Email))
+               OR EXISTS (SELECT 1 FROM ls_contacts WHERE org_id = @OrgId AND company_id = @CompanyId
+                          AND LTRIM(RTRIM(CONCAT(first_name, ' ', last_name))) = @FullName)
+            BEGIN
+                SELECT CAST(0 AS INT);
+                RETURN;
+            END
+            INSERT INTO ls_contacts (org_id, company_id, search_id, first_name, last_name, email, phone, job_title, linkedin_url, metadata_json)
+            VALUES (@OrgId, @CompanyId, @SearchId, @FirstName, @LastName, @Email, @Phone, @JobTitle, @LinkedInUrl, @MetadataJson);
+            SELECT CAST(1 AS INT);";
+
+        await using var connection = _connectionFactory.CreateConnection();
+        var inserted = await connection.ExecuteScalarAsync<int>(new CommandDefinition(sql, new
+        {
+            OrgId = orgId,
+            CompanyId = companyId,
+            SearchId = searchId,
+            FullName = fullName,
+            FirstName = firstName,
+            LastName = lastName,
+            Email = email,
+            Phone = phone,
+            JobTitle = ValueNormalizer.Text(contact.JobTitle),
+            LinkedInUrl = linkedIn,
+            MetadataJson = MetadataBuilder.ForContact(emailValidation, contact.FitScore, contact.AiSummary, contact.Provenance)
+        }, cancellationToken: cancellationToken));
+        return inserted == 1;
     }
 }

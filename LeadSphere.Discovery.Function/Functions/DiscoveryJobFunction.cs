@@ -59,8 +59,15 @@ public sealed class DiscoveryJobFunction
 
         try
         {
+            payload.DeliveryCount = message.DeliveryCount;
             await _discoveryService.ProcessJobAsync(payload, cancellationToken);
             await messageActions.CompleteMessageAsync(message, cancellationToken);
+        }
+        catch (ResearchSliceElapsedException)
+        {
+            // Time slice used: progress is durable (companies, plan checkpoint, pending contacts). Redeliver instead of holding the lock.
+            _logger.LogInformation("Discovery job research slice elapsed; abandoning the message for redelivery. deliveryCount={DeliveryCount}", message.DeliveryCount);
+            await messageActions.AbandonMessageAsync(message, cancellationToken: cancellationToken);
         }
         catch (Exception ex)
         {
