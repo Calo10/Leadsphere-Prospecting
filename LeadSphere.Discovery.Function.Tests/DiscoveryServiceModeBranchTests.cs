@@ -217,6 +217,12 @@ public class DiscoveryServiceModeBranchTests
         public Task<bool> ExistsByLinkedInAsync(Guid orgId, string linkedInUrl, CancellationToken cancellationToken)
             => Task.FromResult(false);
 
+        public Task<bool> InsertEvidenceContactAsync(Guid orgId, Guid searchId, Guid companyId, AiContactData contact, EmailValidationResult? emailValidation,
+            string? locationHint, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(true);
+        }
+
         public Task<bool> InsertAsync(
             Guid orgId,
             Guid searchId,

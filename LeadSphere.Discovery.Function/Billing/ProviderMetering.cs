@@ -31,19 +31,76 @@ public sealed class ProviderMeter : IProviderMeter
     public const string BudgetFeature = "data_providers.budget.monthly";
 
     private readonly IBillingExtrasClient _billing;
+    private readonly IBillingClient? _counts;
     private readonly IAiMeterStore _store;
     private readonly IOptionsMonitor<DiscoveryBillingOptions> _mode;
     private readonly ILogger<ProviderMeter> _logger;
 
-    public ProviderMeter(IBillingExtrasClient billing, IAiMeterStore store, IOptionsMonitor<DiscoveryBillingOptions> mode, ILogger<ProviderMeter> logger)
+    public ProviderMeter(IBillingExtrasClient billing, IAiMeterStore store, IOptionsMonitor<DiscoveryBillingOptions> mode, ILogger<ProviderMeter> logger, IBillingClient? counts = null)
     {
+        _counts = counts;
         _billing = billing;
         _store = store;
         _mode = mode;
         _logger = logger;
     }
 
+    /// <summary>Metered resource "Web Research Queries": one unit per BILLABLE SerpAPI request (cache hits never reach the meter).</summary>
+    public const string WebQueriesFeature = "research.web.queries.monthly";
+
     public async Task<(T Result, bool Billed)?> InvokeAsync<T>(string provider, string operation, Func<CancellationToken, Task<(T Result, bool Billed)>> call,
+        CancellationToken ct)
+    {
+        var scope = DiscoveryBillingScope.Current;
+        var qMode = _counts is null || scope is null || !string.Equals(provider, "serpapi", StringComparison.OrdinalIgnoreCase)
+            ? BillingEnforcementMode.Disabled : _mode.CurrentValue.ModeFor(WebQueriesFeature);
+        if (qMode == BillingEnforcementMode.Disabled) return await InvokeCostAsync(provider, operation, call, ct);
+
+        var ctx = new BillingCallContext(scope!.OrgId, "leadsphere", $"webq-{scope.JobId:N}");
+        var key = $"ls:rq:{scope.JobId:N}:{Guid.NewGuid():N}";
+        if (qMode == BillingEnforcementMode.ObserveOnly)
+        {
+            var observed = await InvokeCostAsync(provider, operation, call, ct);
+            if (observed is { Billed: true })
+            {
+                try { await _counts!.RecordUsageAsync(ctx, WebQueriesFeature, 1, $"{scope.Origin}:{scope.JobId:N}", null, key, CancellationToken.None); }
+                catch (Exception ex) when (ex is BillingServiceException or HttpRequestException or TaskCanceledException)
+                { _logger.LogWarning(ex, "ObserveOnly web research usage for org {OrgId} could not be recorded", scope.OrgId); }
+            }
+            return observed;
+        }
+
+        // Enforced: the unit is reserved BEFORE the paid request; a refusal means no provider call and a partial result for the customer.
+        if (scope.Denied is not null) return null;
+        ReservationResult reservation;
+        try { reservation = await _counts!.ReserveAsync(ctx, WebQueriesFeature, 1, 900, key, ct); }
+        catch (BillingServiceException ex)
+        {
+            _logger.LogWarning(ex, "Web research reservation failed for org {OrgId}; provider not called", scope.OrgId);
+            scope.Denied = Denial(BillingErrorCodes.ServiceUnavailable, "Billing is temporarily unavailable.", ex.ErrorCode, ctx);
+            return null;
+        }
+        if (!reservation.Success || reservation.Reservation is null)
+        {
+            scope.Denied = Denial(BillingErrorCodes.UsageLimitExceeded, "The monthly web research allowance of the current plan is exhausted.", reservation.Reason, ctx);
+            return null;
+        }
+        (T Result, bool Billed)? outcome = null;
+        try { outcome = await InvokeCostAsync(provider, operation, call, ct); }
+        finally
+        {
+            try
+            {
+                if (outcome is { Billed: true }) await _counts!.CommitAsync(ctx, reservation.Reservation.Id, 1, CancellationToken.None);
+                else await _counts!.ReleaseAsync(ctx, reservation.Reservation.Id, CancellationToken.None);
+            }
+            catch (Exception ex) when (ex is BillingServiceException or HttpRequestException or TaskCanceledException)
+            { _logger.LogWarning(ex, "Web research settlement for org {OrgId} deferred (reservation expires and is released by Nexa)", scope.OrgId); }
+        }
+        return outcome;
+    }
+
+    private async Task<(T Result, bool Billed)?> InvokeCostAsync<T>(string provider, string operation, Func<CancellationToken, Task<(T Result, bool Billed)>> call,
         CancellationToken ct)
     {
         var mode = _mode.CurrentValue.ModeFor(BudgetFeature);

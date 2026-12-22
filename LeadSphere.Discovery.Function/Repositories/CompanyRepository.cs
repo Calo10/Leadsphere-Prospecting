@@ -4,6 +4,9 @@ using LeadSphere.Discovery.Function.Models;
 
 namespace LeadSphere.Discovery.Function.Repositories;
 
+/// <summary>A stored company still waiting for contact discovery, with what the scoring rubric needs.</summary>
+public sealed record PendingContactCompany(Guid Id, string Name, string Domain, double? FitScore, string? AiSummary, string? BuySignal);
+
 public interface ICompanyRepository
 {
     Task<bool> ExistsByDomainAsync(Guid orgId, string domain, CancellationToken cancellationToken);
@@ -25,6 +28,19 @@ public interface ICompanyRepository
 
     /// <summary>Stored prospects (companies) of the organization.</summary>
     Task<long> CountAsync(Guid orgId, CancellationToken cancellationToken) => Task.FromResult(0L);
+
+    /// <summary>Domains the organization already holds (delivered before): never returned again as new discoveries.</summary>
+    Task<IReadOnlyCollection<string>> GetDomainsAsync(Guid orgId, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyCollection<string>>([]);
+
+    /// <summary>Companies already stored for this search (earlier deliveries of a sliced search included).</summary>
+    Task<int> CountBySearchAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken) => Task.FromResult(0);
+
+    /// <summary>Companies of this search whose contact discovery has not finished yet (no marker): resumable after a redelivery or a time budget.</summary>
+    Task<IReadOnlyList<PendingContactCompany>> GetPendingContactCompaniesAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<PendingContactCompany>>([]);
+
+    /// <summary>Records the outcome of contact discovery in the company metadata (status, count, time, company-level channels).</summary>
+    Task MarkContactDiscoveryAsync(Guid orgId, Guid companyId, string discoveryJson, string? channelsJson, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 public sealed class CompanyRepository : ICompanyRepository
@@ -151,5 +167,47 @@ public sealed class CompanyRepository : ICompanyRepository
         }, cancellationToken: cancellationToken);
 
         return await connection.ExecuteScalarAsync<Guid>(command);
+    }
+
+    public async Task<IReadOnlyCollection<string>> GetDomainsAsync(Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        var rows = await connection.QueryAsync<string>(new CommandDefinition("SELECT DISTINCT LOWER(domain) FROM ls_companies WHERE org_id = @OrgId AND domain IS NOT NULL", new { OrgId = orgId }, cancellationToken: cancellationToken));
+        return rows.ToList();
+    }
+
+    public async Task<int> CountBySearchAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            "SELECT COUNT(1) FROM ls_companies WHERE org_id = @OrgId AND search_id = @SearchId", new { OrgId = orgId, SearchId = searchId }, cancellationToken: cancellationToken));
+    }
+
+    public async Task<IReadOnlyList<PendingContactCompany>> GetPendingContactCompaniesAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken)
+    {
+        const string sql = @"
+            SELECT id AS Id, name AS Name, domain AS Domain,
+                   TRY_CAST(JSON_VALUE(metadata_json, '$.fitScore') AS FLOAT) AS FitScore,
+                   JSON_VALUE(metadata_json, '$.aiSummary') AS AiSummary,
+                   JSON_VALUE(metadata_json, '$.buySignal') AS BuySignal
+            FROM ls_companies
+            WHERE org_id = @OrgId AND search_id = @SearchId AND domain IS NOT NULL
+              AND JSON_VALUE(metadata_json, '$.contactDiscovery.status') IS NULL
+            ORDER BY created_at;";
+        await using var connection = _connectionFactory.CreateConnection();
+        var rows = await connection.QueryAsync<PendingContactCompany>(new CommandDefinition(sql, new { OrgId = orgId, SearchId = searchId }, cancellationToken: cancellationToken));
+        return rows.ToList();
+    }
+
+    public async Task MarkContactDiscoveryAsync(Guid orgId, Guid companyId, string discoveryJson, string? channelsJson, CancellationToken cancellationToken)
+    {
+        const string sql = @"
+            UPDATE ls_companies
+            SET metadata_json = JSON_MODIFY(JSON_MODIFY(ISNULL(metadata_json, N'{}'), '$.contactDiscovery', JSON_QUERY(@Discovery)),
+                                            '$.channels', JSON_QUERY(@Channels)),
+                updated_at = TODATETIMEOFFSET(SYSUTCDATETIME(), '+00:00')
+            WHERE org_id = @OrgId AND id = @Id;";
+        await using var connection = _connectionFactory.CreateConnection();
+        await connection.ExecuteAsync(new CommandDefinition(sql, new { OrgId = orgId, Id = companyId, Discovery = discoveryJson, Channels = channelsJson }, cancellationToken: cancellationToken));
     }
 }
