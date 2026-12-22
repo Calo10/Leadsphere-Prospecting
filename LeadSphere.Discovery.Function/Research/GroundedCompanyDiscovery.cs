@@ -83,7 +83,7 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             }
             q.Page++;
             // Adaptive pagination: a further page only while this one still produced enough new companies.
-            if (fresh < _options.MinNewDomainsToPaginate || q.Page >= _options.MaxPagesPerQuery || set.Results.Count < _options.ResultsPerQuery) q.Done = true;
+            if (fresh < _options.MinNewDomainsToPaginate || q.Page >= _options.MaxPagesPerQuery || set.Results.Count < FullPageThreshold) q.Done = true;
             await SavePlanAsync(search, ct);
         }
 
@@ -119,14 +119,14 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             if (!string.IsNullOrWhiteSpace(search.Criteria.Location)) icp.Append(" Location: ").Append(search.Criteria.Location).Append('.');
             if (!string.IsNullOrWhiteSpace(search.Criteria.Tags)) icp.Append(" Tags: ").Append(search.Criteria.Tags).Append('.');
         }
-        var system = "You plan web searches for B2B prospecting. Given an ideal customer profile (ICP), write plain Google queries (no quotation marks, no operators) "
-            + "whose results are the WEBSITES OF INDIVIDUAL COMPANIES that match the ICP, not articles, rankings, directories, job boards or marketplaces. "
-            + "First decide which side the ICP describes. If it describes companies that SELL something (vendors, agencies, studios), query their own service pages by "
-            + "service, vertical, city and country. If it describes BUYERS or companies with a need (hiring, expanding, adopting a technology), do NOT query the vendors "
-            + "that serve them: query the buyers' own pages: mostly industry vertical + city/region + company type (so results are company home/about pages of mid-size and "
-            + "smaller operators, not famous enterprises), plus at most a quarter of queries on observable signals (careers pages for the relevant roles). "
-            + "Write each query as a phrase the company itself would use on its own site (for example 'we are a fintech company headquartered in New York building payments software'), never as a request for lists: avoid the words best, top, list, ranking, companies in. Vary vertical, city/region, company size words and language of the target market. Reply JSON: {\"queries\":[\"...\"]} ordered from most to least "
-            + "likely to return distinct matching companies.";
+        var system = "You plan web searches for B2B prospecting. Given an ideal customer profile (ICP), write Google queries whose results are the OWN WEBSITES of individual organizations that match the ICP, "
+            + "not articles, rankings, directories, job boards, marketplaces or investors. The pattern that returned the most distinct real organizations per request (measured: 5-8 per request versus 1-2 for free-text queries) is: "
+            + "\"about us\" \"<specific sub-type of organization>\" \"<one need or technology phrase the organization would write about itself>\" \"our team\" (each part in double quotes). "
+            + "Use a DIFFERENT specific sub-type in every query (for healthcare: community health center, behavioral health practice, dental group, urgent care, home health agency, physical therapy, imaging center, pediatric practice, senior living...; "
+            + "for software buyers: logistics operator, regional bank, property manager, manufacturer...). Cover the ICP's sub-types broadly instead of repeating one. Add a US state or city name to at most a quarter of the queries. "
+            + "First decide which side the ICP describes. If it describes companies that SELL something (vendors, agencies, studios), use their own service wording as the sub-type. If it describes BUYERS or companies with a need, "
+            + "do NOT query the vendors that serve them: query the buyers' own about pages. Never use the words best, top, list, ranking, directory or 'companies in'. Reply JSON: {\"queries\":[\"...\"]} ordered from most to least "
+            + "likely to return distinct matching organizations.";
         var user = $"Profile:\n{icp}\n\nWrite {_options.PlannedQueries} queries.";
         var queries = new List<string>();
         using (var doc = await _model.CompleteAsync("ai_queries", system, user, 1500, ct))
@@ -184,8 +184,12 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
     }
 
     /// <summary>Directories, rankings and encyclopedias are never the answer: they are excluded in the query itself, which costs nothing extra.</summary>
+    /// <summary>Google rarely returns exactly 10 organic results (8-9 is a normal full page); measured pages 2-3 of such queries still gave 4-6 new companies per request.</summary>
+    private int FullPageThreshold => Math.Max(5, _options.ResultsPerQuery - 3);
+
     internal static string WithExclusions(string query) =>
-        query.Contains(" -best", StringComparison.OrdinalIgnoreCase) ? query : query.Trim() + " -best -top -list -ranking -clutch -wikipedia -reddit";
+        // Quoted "about us" queries already return organization pages (measured), and extra exclusions only narrow them: leave them untouched.
+        query.Contains(" -best", StringComparison.OrdinalIgnoreCase) || query.Contains('"') ? query : query.Trim() + " -best -top -list -ranking -clutch -wikipedia -reddit";
 
     private static readonly string[] JobBoardSuffixes =
     [

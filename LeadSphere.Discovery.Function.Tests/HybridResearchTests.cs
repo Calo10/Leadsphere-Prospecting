@@ -187,4 +187,22 @@ public class HybridResearchTests
         n.Should().Contain("jane doe").And.Contain("chief executive officer");
         ContactFitScorer.Normalize("CEO \uD83D Founder").Should().Contain("ceo");
     }
+
+    [Fact]
+    public async Task A_page_of_nine_results_with_new_companies_still_paginates()
+    {
+        var calls = new List<int?>();
+        var search = new FakeSearch();
+        search.Answer = q => Enumerable.Range(0, 9).Select(i => R($"https://org{calls.Count}-{i}.com/about", $"Org {calls.Count} {i}", "about us")).ToList();
+        var store = new MemStore();
+        store.Data["plan:" + Guid.Empty.ToString("N")] = "[]";
+        var model = new ScriptedModel();
+        var searchRecord = new SearchRecord { Id = Guid.NewGuid(), OrgId = Guid.NewGuid(), ProfileDescription = "clinics" };
+        store.Data["plan:" + searchRecord.Id.ToString("N")] = System.Text.Json.JsonSerializer.Serialize(new[] { new { Q = "\"about us\" \"clinic\"", Page = 0, Done = false } });
+        var grounded = new GroundedCompanyDiscovery(Provider(search, store), model, store, Microsoft.Extensions.Options.Options.Create(new ResearchOptions()), NullLogger<GroundedCompanyDiscovery>.Instance);
+        using var _ = DiscoveryBillingScope.Begin(Guid.NewGuid(), Guid.NewGuid(), "test", null);
+        DiscoveryBillingScope.Current!.ResearchQueryBudget = 10;
+        await grounded.NextBatchAsync(searchRecord, null, 30, new HashSet<string>(), 100, default);
+        search.Calls.Should().BeGreaterThan(1, "a 9-result page that produced new companies is a full page");
+    }
 }
