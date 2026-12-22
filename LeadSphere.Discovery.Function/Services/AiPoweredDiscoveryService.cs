@@ -118,6 +118,8 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
         // Hybrid research: companies come from real provider results (SerpAPI) classified by the model; the model alone is never a source of facts.
         var hybridOn = _grounded is not null && _research.HybridEnabled && !isPretest;
+        // Never offer an organization a company it already holds as a new discovery (also keeps local candidates from being paid for twice).
+        if (hybridOn) foreach (var held in await _companies.GetDomainsAsync(message.OrgId, cancellationToken)) seenDomains.Add(held);
         string? researchLimitation = null;
         var rscope = LeadSphere.Discovery.Function.Billing.DiscoveryBillingScope.Current;
         if (hybridOn && rscope is not null && rscope.ResearchQueryBudget is null)
@@ -216,6 +218,9 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 {
                     Company = g.Company, SourceUrl = g.SourceUrl, FitScore = g.Fit, ConfidenceScore = 0.8, AiSummary = g.Summary, BuySignal = g.BuySignal,
                 }).ToList();
+                if (rscope is not null) { rscope.LocalCandidates += gb.LocalCandidates; rscope.LocalAccepted += gb.LocalAccepted; }
+                if (gb.LocalCandidates > 0 || gb.LocalAccepted > 0)
+                    _logger.LogInformation("AIPoweredSearch {SearchId} local intelligence: {Candidates} candidates, {Accepted} accepted, {Requests} provider requests", search.Id, gb.LocalCandidates, gb.LocalAccepted, gb.Requests);
                 if (gb.Limitation is not null) researchLimitation = gb.Limitation;
                 if (leads.Count == 0) break;
             }

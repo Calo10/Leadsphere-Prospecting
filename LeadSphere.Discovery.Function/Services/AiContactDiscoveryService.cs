@@ -53,6 +53,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
     private readonly LeadSphere.Discovery.Function.Research.IResearchProvider? _research;
     private readonly LeadSphere.Discovery.Function.Research.ResearchOptions _researchOptions;
     private readonly ILogger<AiContactDiscoveryService> _logger;
+    private readonly LeadSphere.Discovery.Function.Intelligence.IIntelligence? _intel;
 
     public AiContactDiscoveryService(
         IContactEvidenceCollector collector,
@@ -65,8 +66,10 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
         ILogger<AiContactDiscoveryService> logger,
         IDiscoveryAiMeter? meter = null,
         LeadSphere.Discovery.Function.Research.IResearchProvider? research = null,
-        IOptions<LeadSphere.Discovery.Function.Research.ResearchOptions>? researchOptions = null)
+        IOptions<LeadSphere.Discovery.Function.Research.ResearchOptions>? researchOptions = null,
+        LeadSphere.Discovery.Function.Intelligence.IIntelligence? intelligence = null)
     {
+        _intel = intelligence;
         _research = research;
         _researchOptions = researchOptions?.Value ?? new LeadSphere.Discovery.Function.Research.ResearchOptions();
         _collector = collector;
@@ -129,7 +132,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
 
     // ───────────────────────── contact discovery ─────────────────────────
 
-    private sealed record Collected(ContactTarget Target, CompanyEvidence Evidence, List<ProposedContact> Proposed, string Status);
+    private sealed record Collected(ContactTarget Target, CompanyEvidence Evidence, List<ProposedContact> Proposed, string Status, List<LeadSphere.Discovery.Function.Intelligence.IntelContact>? Reused = null);
 
     public async Task<ContactStageResult> DiscoverAsync(DiscoveryJobMessage message, SearchRecord search, IReadOnlyList<ContactTarget> targets, RoleProfile profile,
         string? locationHint, Func<string, Task> reportStage, Func<Task<bool>> isCancelled, CancellationToken cancellationToken)
@@ -172,7 +175,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
 
         // Pass B: verify against the evidence, score, validate emails, store. Sequential and idempotent per company.
         await reportStage(JobStages.CalculatingFit);
-        var prepared = collected.Select(c => (c, contacts: Prepare(c, search, profile))).ToList();
+        var prepared = collected.Select(c => (c, contacts: c.Reused is not null ? Personalize(c, profile) : Prepare(c, search, profile))).ToList();
         await reportStage(JobStages.EnrichingContacts);
         await LookupLinkedInAsync(prepared.SelectMany(p => p.contacts.Select(ct => (company: p.c.Target, contact: ct))).ToList(), locationHint, cancellationToken);
         var inserted = 0;
@@ -202,10 +205,18 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                     if (!mx.HasMxRecord) { contact.Provenance.InferredEmail = null; contact.Provenance.EmailPattern = null; contact.Provenance.EmailPatternExample = null; contact.Provenance.EmailStatus = "unavailable"; }
                 }
                 if (await _contacts.InsertEvidenceContactAsync(message.OrgId, message.SearchId, c.Target.CompanyId, contact, validation, locationHint, cancellationToken))
+                {
                     count++;
+                    if (_intel is { Enabled: true } && c.Reused is null)
+                        try { await _intel.RecordContactAsync(message.OrgId, c.Target.Domain, contact, cancellationToken); }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "Intelligence write-back failed for a contact of {Domain}", c.Target.Domain); }
+                }
             }
             inserted += count;
             if (count > 0) withContacts++;
+            if (_intel is { Enabled: true } && c.Reused is null && c.Status == "ok")
+                try { await _intel.RecordCompanyChannelsAsync(message.OrgId, c.Target.Domain, c.Evidence.Emails.Where(e => GenericEmailFilter.IsGeneric(e) && (e.EndsWith("@" + c.Evidence.Domain) || e.EndsWith("." + c.Evidence.Domain))).Take(3), c.Evidence.Phones.Values.Take(2), cancellationToken); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "Intelligence channel write-back failed for {Domain}", c.Target.Domain); }
             await MarkAsync(message.OrgId, c, count, cancellationToken);
         }
 
@@ -259,6 +270,18 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
     {
         // Untrusted host: the collector refuses anything that is not a plain public DNS name, and every connection (redirects included) is
         // restricted to public addresses by PublicHostGuard.ConnectAsync.
+        if (_intel is { Enabled: true })
+        {
+            // Local first: contacts whose employment evidence is still fresh are reused (no crawl, no model call); the Fit Score is recomputed for THIS search below.
+            var known = await _intel.GetFreshContactsAsync(search.OrgId, target.Domain, ct);
+            if (known.Count > 0)
+            {
+                var reusedEvidence = new CompanyEvidence { Domain = target.Domain };
+                foreach (var ch in await _intel.GetCompanyChannelsAsync(search.OrgId, target.Domain, ct))
+                    if (ch.Kind == "email") reusedEvidence.Emails.Add(ch.Value); else if (ch.Kind == "phone") reusedEvidence.Phones[new string(ch.Value.Where(char.IsDigit).ToArray())] = ch.Value;
+                return new Collected(target, reusedEvidence, [], "ok", known.ToList());
+            }
+        }
         var evidence = await _collector.CollectAsync(target.Domain, ct);
         if (evidence.Blocked) return new Collected(target, evidence, [], "unsafe_host");
         if (evidence.RobotsDisallowed) return new Collected(target, evidence, [], "robots_disallowed");
@@ -329,6 +352,39 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
             }
 
         return result.OrderByDescending(x => x.Provenance!.FitScore100).ThenByDescending(x => x.Provenance!.Confidence).Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
+    }
+
+    /// <summary>Builds this search's contacts from previously verified public intelligence. Only the Fit Score is search-specific; evidence, channels and their classes are as verified at the source.</summary>
+    private List<AiContactData> Personalize(Collected c, RoleProfile profile)
+    {
+        var result = new List<AiContactData>();
+        foreach (var k in c.Reused!)
+        {
+            var fit = ContactFitScorer.Score(k.Title ?? "", profile, c.Target.CompanyFit, !string.IsNullOrWhiteSpace(c.Target.BuySignal));
+            if (fit.Score < _options.MinContactFitScore) continue;
+            var email = k.Channels.FirstOrDefault(x => x.Kind == "email" && x.Class is "found" or "verified");
+            var inferred = email is null ? k.Channels.FirstOrDefault(x => x.Kind == "email" && x.Class == "inferred") : null;
+            var phone = k.Channels.FirstOrDefault(x => x.Kind == "phone" && x.Class == "direct");
+            var li = k.Channels.FirstOrDefault(x => x.Kind == "linkedin");
+            var parts = k.FullName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            result.Add(new AiContactData
+            {
+                FullName = k.FullName, FirstName = parts[0], LastName = parts.Length > 1 ? string.Join(' ', parts.Skip(1)) : null, JobTitle = k.Title,
+                Email = email?.Value, Phone = phone?.Value, LinkedInUrl = li?.Value,
+                FitScore = Math.Round(fit.Score / 100.0, 2), AiSummary = fit.Reason,
+                Provenance = new ContactProvenance
+                {
+                    Evidence = k.EvidenceQuote, SourceUrl = k.EvidenceUrl, Department = fit.Department, Seniority = fit.Seniority.ToString().ToLowerInvariant(), Location = k.Location,
+                    EmailStatus = email is not null ? (email.Class == "verified" ? "verified" : "published") : inferred is not null ? "inferred" : "unavailable",
+                    InferredEmail = inferred?.Value, EmailPattern = inferred?.Pattern,
+                    PhoneStatus = phone is null ? "unavailable" : "direct",
+                    LinkedInStatus = li is null ? "unavailable" : li.Class == "potential" ? "potential" : "verified",
+                    FitScore100 = fit.Score, FitReason = fit.Reason,
+                    Confidence = Math.Min(0.95, 0.55 + (email is not null ? 0.1 : 0) + (li is not null ? 0.1 : 0) + (phone is not null ? 0.05 : 0)), VerifiedAt = k.VerifiedAt,
+                },
+            });
+        }
+        return result.OrderByDescending(x => x.Provenance!.FitScore100).Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
     }
 
     private async Task MarkAsync(Guid orgId, Collected c, int stored, CancellationToken ct)

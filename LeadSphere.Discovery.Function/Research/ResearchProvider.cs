@@ -140,17 +140,18 @@ public sealed class SerpApiResearchProvider : IResearchProvider
 
     public string Name => "serpapi";
 
-    internal static string CacheKey(string query, WebSearchContext? c)
+    internal static string CacheKey(string query, WebSearchContext? c, Guid? tenant = null)
     {
         var raw = string.Join('|', "serpapi", "google", query.Trim().ToLowerInvariant(), c?.CountryCode?.ToLowerInvariant(), c?.Language?.ToLowerInvariant(),
             c?.Location?.Trim().ToLowerInvariant(), c?.Start ?? 0);
+        if (tenant is { } t && t != Guid.Empty) raw += "|org:" + t.ToString("N");
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
     }
 
     public async Task<ResearchResultSet> SearchAsync(string query, WebSearchContext? context, CancellationToken ct)
     {
         var scope = DiscoveryBillingScope.Current;
-        var key = CacheKey(query, context);
+        var key = CacheKey(query, context, _options.CrossTenantCache ? null : scope?.OrgId);
         try
         {
             var cached = await _store.GetAsync(key, ct);
@@ -197,7 +198,7 @@ public sealed class SerpApiResearchProvider : IResearchProvider
             return ResearchResultSet.Empty("provider_unavailable");
         }
 
-        try { await _store.PutAsync(key, "serp", null, JsonSerializer.Serialize(results), TimeSpan.FromDays(Math.Max(1, _options.CacheDays)), ct); }
+        try { await _store.PutAsync(key, "serp", _options.CrossTenantCache ? null : scope?.OrgId, JsonSerializer.Serialize(results), TimeSpan.FromDays(Math.Max(1, _options.CacheDays)), ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "Research cache write failed"); }
         return new ResearchResultSet(results, false, true);
     }

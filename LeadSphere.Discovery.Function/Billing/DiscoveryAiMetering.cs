@@ -75,6 +75,9 @@ public sealed class DiscoveryBillingScope
     /// <summary>Max billable provider requests for this search; null = technical default only.</summary>
     public int? ResearchQueryBudget { get; set; }
     public int ResearchQueriesUsed => Volatile.Read(ref _researchUsed);
+    /// <summary>Local intelligence served without provider requests: candidates read and companies the relevance evaluation accepted.</summary>
+    public int LocalCandidates { get; set; }
+    public int LocalAccepted { get; set; }
     public int ResearchCacheHits => Volatile.Read(ref _researchCacheHits);
     public bool ResearchBudgetExhausted { get; private set; }
     public int ResearchQueriesRemaining => ResearchQueryBudget is { } b ? Math.Max(0, b - ResearchQueriesUsed) : int.MaxValue;

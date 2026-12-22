@@ -55,6 +55,9 @@ var host = new HostBuilder()
         services.AddSingleton<LeadSphere.Discovery.Function.Research.IResearchStore, LeadSphere.Discovery.Function.Research.SqlResearchStore>();
         services.AddScoped<LeadSphere.Discovery.Function.Research.IResearchProvider, LeadSphere.Discovery.Function.Research.SerpApiResearchProvider>();
         services.AddScoped<LeadSphere.Discovery.Function.Research.IModelJsonClient, LeadSphere.Discovery.Function.Research.ModelJsonClient>();
+        services.AddOptions<LeadSphere.Discovery.Function.Intelligence.IntelOptions>().Bind(context.Configuration.GetSection("Intelligence"));
+        services.AddSingleton<LeadSphere.Discovery.Function.Intelligence.IIntelStore, LeadSphere.Discovery.Function.Intelligence.SqlIntelStore>();
+        services.AddScoped<LeadSphere.Discovery.Function.Intelligence.IIntelligence, LeadSphere.Discovery.Function.Intelligence.IntelligenceService>();
         services.AddScoped<LeadSphere.Discovery.Function.Research.IGroundedCompanyDiscovery, LeadSphere.Discovery.Function.Research.GroundedCompanyDiscovery>();
         services.AddScoped<IAiPoweredDiscoveryService, AiPoweredDiscoveryService>();
         services.AddScoped<IDiscoveryService, DiscoveryService>();

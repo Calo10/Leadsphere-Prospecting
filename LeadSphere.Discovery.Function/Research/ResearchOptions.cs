@@ -7,6 +7,8 @@ public sealed class ResearchOptions
 
     /// <summary>When false AI Search keeps its previous model-only behaviour (no provider calls).</summary>
     public bool HybridEnabled { get; set; } = true;
+    /// <summary>OFF until the provider's terms allow serving one customer's paid results to another. While off, cached provider responses are partitioned by organization: a cache hit is only ever free for the organization that paid for it.</summary>
+    public bool CrossTenantCache { get; set; }
     /// <summary>The model may only add companies that a provider result supports. Keep false: the model is never a source of facts.</summary>
     public bool AllowModelOnlyCompanies { get; set; }
     /// <summary>Days a public search result may be reused across organizations (no tenant data is stored in it).</summary>

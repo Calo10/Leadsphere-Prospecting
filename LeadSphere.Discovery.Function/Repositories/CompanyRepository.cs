@@ -29,6 +29,9 @@ public interface ICompanyRepository
     /// <summary>Stored prospects (companies) of the organization.</summary>
     Task<long> CountAsync(Guid orgId, CancellationToken cancellationToken) => Task.FromResult(0L);
 
+    /// <summary>Domains the organization already holds (delivered before): never returned again as new discoveries.</summary>
+    Task<IReadOnlyCollection<string>> GetDomainsAsync(Guid orgId, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyCollection<string>>([]);
+
     /// <summary>Companies already stored for this search (earlier deliveries of a sliced search included).</summary>
     Task<int> CountBySearchAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken) => Task.FromResult(0);
 
@@ -164,6 +167,13 @@ public sealed class CompanyRepository : ICompanyRepository
         }, cancellationToken: cancellationToken);
 
         return await connection.ExecuteScalarAsync<Guid>(command);
+    }
+
+    public async Task<IReadOnlyCollection<string>> GetDomainsAsync(Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        var rows = await connection.QueryAsync<string>(new CommandDefinition("SELECT DISTINCT LOWER(domain) FROM ls_companies WHERE org_id = @OrgId AND domain IS NOT NULL", new { OrgId = orgId }, cancellationToken: cancellationToken));
+        return rows.ToList();
     }
 
     public async Task<int> CountBySearchAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken)

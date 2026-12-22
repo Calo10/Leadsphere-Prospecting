@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using LeadSphere.Discovery.Function.Billing;
+using LeadSphere.Discovery.Function.Intelligence;
 using LeadSphere.Discovery.Function.Models;
 using LeadSphere.Discovery.Function.Services;
 using Microsoft.Extensions.Logging;
@@ -8,7 +9,7 @@ using Microsoft.Extensions.Options;
 
 namespace LeadSphere.Discovery.Function.Research;
 
-public sealed record GroundedLead(AiCompanyData Company, double Fit, string? BuySignal, string? Summary, string SourceUrl, string Query);
+public sealed record GroundedLead(AiCompanyData Company, double Fit, string? BuySignal, string? Summary, string SourceUrl, string Query, bool Local = false);
 
 public sealed class GroundedBatch
 {
@@ -17,6 +18,9 @@ public sealed class GroundedBatch
     public string? Limitation { get; set; }
     public int Requests { get; set; }
     public int CacheHits { get; set; }
+    /// <summary>Candidates read from the intelligence layer (no provider request) and how many of them the relevance evaluation accepted as companies.</summary>
+    public int LocalCandidates { get; set; }
+    public int LocalAccepted { get; set; }
 }
 
 public interface IGroundedCompanyDiscovery
@@ -41,13 +45,17 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
     private List<PlannedQuery>? _plan;
     private readonly List<Candidate> _pool = [];
     private readonly HashSet<string> _poolDomains = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<Candidate> _localPool = [];
+    private bool _localLoaded;
+    private readonly IIntelligence? _intel;
     private int _next;
 
     private sealed class PlannedQuery { public string Q { get; set; } = ""; public int Page { get; set; } public bool Done { get; set; } }
-    private sealed record Candidate(string Domain, string Title, string Snippet, string Url, string Query);
+    private sealed record Candidate(string Domain, string Title, string Snippet, string Url, string Query, bool Local = false);
 
-    public GroundedCompanyDiscovery(IResearchProvider provider, IModelJsonClient model, IResearchStore store, IOptions<ResearchOptions> options, ILogger<GroundedCompanyDiscovery> logger)
+    public GroundedCompanyDiscovery(IResearchProvider provider, IModelJsonClient model, IResearchStore store, IOptions<ResearchOptions> options, ILogger<GroundedCompanyDiscovery> logger, IIntelligence? intelligence = null)
     {
+        _intel = intelligence;
         _provider = provider;
         _model = model;
         _store = store;
@@ -62,6 +70,35 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
         _plan ??= await LoadOrBuildPlanAsync(search, context, ct);
         var reqStart = scope?.ResearchQueriesUsed ?? 0;
         var hitStart = scope?.ResearchCacheHits ?? 0;
+
+        // Local first: what the intelligence layer already knows is evaluated against THIS ICP (one metered classification, zero provider requests) before any live research.
+        if (!_localLoaded && _intel is { Enabled: true })
+        {
+            _localLoaded = true;
+            try
+            {
+                var icpText = new StringBuilder(SearchFeedbackSignals.OriginalProfile(search.ProfileDescription));
+                if (search.Criteria is not null) icpText.Append(' ').Append(search.Criteria.Industry).Append(' ').Append(search.Criteria.Location).Append(' ').Append(search.Criteria.Tags);
+                foreach (var l in await _intel.FindCompaniesAsync(search.OrgId, icpText.ToString(), ct))
+                {
+                    var domain = l.Company.Domain;
+                    if (seenDomains.Contains(domain) || !_poolDomains.Add(domain)) continue; // already delivered to this organization or already pooled
+                    var snippet = string.Join(" | ", new[] { l.Company.Description, l.Company.Industry, l.Company.Location, l.FreshSignal is null ? null : "Signal: " + l.FreshSignal }.Where(x => !string.IsNullOrWhiteSpace(x)));
+                    _localPool.Add(new Candidate(domain, l.Company.Name, snippet, l.Company.SourceUrl ?? $"https://{domain}/", "local", true));
+                }
+                batch.LocalCandidates = _localPool.Count;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogWarning(ex, "Local intelligence lookup failed; continuing with live research"); }
+        }
+        while (batch.Leads.Count < wanted && _localPool.Count > 0)
+        {
+            var chunk = _localPool.Take(_options.ClassifyBatchSize).ToList();
+            _localPool.RemoveRange(0, chunk.Count);
+            var accepted = await ClassifyAsync(search, chunk, ct);
+            foreach (var l in accepted) { if (seenDomains.Contains(l.Company.Domain!)) continue; batch.Leads.Add(l); batch.LocalAccepted++; }
+        }
+        if (batch.Leads.Count >= wanted) return batch;
+        wanted -= batch.Leads.Count;
 
         // Collect until the pool can fill the batch (candidates are cheap; classification keeps only real companies).
         var poolTarget = wanted * 2;
@@ -181,7 +218,13 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             {
                 Name = name!.Trim(), Domain = cand.Domain, Website = $"https://{cand.Domain}/", Industry = Str(e, "industry"), Location = Str(e, "location"),
                 Description = Str(e, "summary"),
-            }, fit, Str(e, "buySignal"), Str(e, "summary"), cand.Url, cand.Query));
+            }, fit, Str(e, "buySignal"), Str(e, "summary"), cand.Url, cand.Query, cand.Local));
+            if (!cand.Local && _intel is { Enabled: true })
+            {
+                // Public facts only (no Fit Score, ICP or search): the identity and description of the company as its search result states them, plus a dated signal when the result shows one.
+                try { await _intel.RecordCompanyAsync(search.OrgId, cand.Domain, name!, Str(e, "industry"), Str(e, "location"), Str(e, "summary"), IntelSources.SearchResult, cand.Url, Str(e, "buySignal"), ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "Intelligence write-back failed for {Domain}", cand.Domain); }
+            }
         }
         return list;
     }
