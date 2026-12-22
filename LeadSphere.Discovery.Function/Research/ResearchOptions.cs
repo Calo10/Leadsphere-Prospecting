@@ -28,5 +28,6 @@ public sealed class ResearchOptions
     public int GlobalMonthlyLimit { get; set; } = 900;
     /// <summary>Selective LinkedIn lookups per contact (one billable request each) only for contacts at or above this fit (0-100).</summary>
     public int LinkedInLookupMinFit { get; set; } = 70;
+    public int LinkedInLookupNamesPerQuery { get; set; } = 3;
     public int LinkedInLookupsPerSearch { get; set; } = 15;
 }

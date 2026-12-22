@@ -208,29 +208,41 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
     }
 
     /// <summary>
-    /// Selective enrichment: only the best-fitting contacts without a LinkedIn profile get ONE provider request each, within the search's research budget.
+    /// Selective enrichment: only the best-fitting contacts without a LinkedIn profile are looked up, ONE provider request per company, within the search's research budget.
     /// A result is accepted only when its title carries the person's full name and the company; it is then marked "search_result", never "published".
     /// </summary>
     private async Task LookupLinkedInAsync(List<(ContactTarget company, AiContactData contact)> items, string? locationHint, CancellationToken ct)
     {
         if (_research is null || !_researchOptions.HybridEnabled) return;
         var scope = DiscoveryBillingScope.Current;
-        var candidates = items
+        // One request per COMPANY: the query names up to LinkedInLookupNamesPerQuery of its best contacts, and every returned profile is matched
+        // against each of them (full name in the title + company). Companies are served best contact first, within the search's research budget.
+        var groups = items
             .Where(i => string.IsNullOrWhiteSpace(i.contact.LinkedInUrl) && (i.contact.Provenance?.FitScore100 ?? 0) >= _researchOptions.LinkedInLookupMinFit)
-            .OrderByDescending(i => i.contact.Provenance!.FitScore100)
+            .GroupBy(i => i.company.CompanyId)
+            .Select(g => g.OrderByDescending(i => i.contact.Provenance!.FitScore100).Take(Math.Max(1, _researchOptions.LinkedInLookupNamesPerQuery)).ToList())
+            .OrderByDescending(g => g[0].contact.Provenance!.FitScore100)
             .Take(_researchOptions.LinkedInLookupsPerSearch);
-        foreach (var (company, contact) in candidates)
+        foreach (var group in groups)
         {
             if (ct.IsCancellationRequested || scope?.ResearchBudgetExhausted == true) break;
+            var company = group[0].company;
             try
             {
-                var set = await _research.SearchAsync($"\"{contact.FullName}\" \"{company.Name}\" site:linkedin.com/in", new WebSearchContext { CountryCode = "us", Language = "en" }, ct);
+                var names = string.Join(" OR ", group.Select(g => $"\"{g.contact.FullName}\""));
+                var query = group.Count == 1
+                    ? $"\"{group[0].contact.FullName}\" \"{company.Name}\" site:linkedin.com/in"
+                    : $"site:linkedin.com/in \"{company.Name}\" ({names})";
+                var set = await _research.SearchAsync(query, new WebSearchContext { CountryCode = "us", Language = "en" }, ct);
                 if (set.Limitation is not null) break;
-                var url = LinkedInLookup.Match(set.Results, contact.FullName!, company.Name, company.Domain);
-                if (url is null) continue;
-                contact.LinkedInUrl = url;
-                contact.Provenance!.LinkedInStatus = "search_result";
-                contact.Provenance.Confidence = Math.Min(0.95, contact.Provenance.Confidence + 0.05);
+                foreach (var (_, contact) in group)
+                {
+                    var url = LinkedInLookup.Match(set.Results, contact.FullName!, company.Name, company.Domain);
+                    if (url is null) continue;
+                    contact.LinkedInUrl = url;
+                    contact.Provenance!.LinkedInStatus = "search_result";
+                    contact.Provenance.Confidence = Math.Min(0.95, contact.Provenance.Confidence + 0.05);
+                }
             }
             catch (BillingDeniedException) { break; }
             catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "LinkedIn lookup failed for {Company}", company.Name); }
