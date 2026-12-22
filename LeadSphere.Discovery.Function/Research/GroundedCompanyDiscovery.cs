@@ -9,7 +9,7 @@ using Microsoft.Extensions.Options;
 
 namespace LeadSphere.Discovery.Function.Research;
 
-public sealed record GroundedLead(AiCompanyData Company, double Fit, string? BuySignal, string? Summary, string SourceUrl, string Query, bool Local = false);
+public sealed record GroundedLead(AiCompanyData Company, double Fit, string? BuySignal, string? Summary, string SourceUrl, string Query, bool Local = false, bool Stale = false);
 
 public sealed class GroundedBatch
 {
@@ -21,6 +21,8 @@ public sealed class GroundedBatch
     /// <summary>Candidates read from the intelligence layer (no provider request) and how many of them the relevance evaluation accepted as companies.</summary>
     public int LocalCandidates { get; set; }
     public int LocalAccepted { get; set; }
+    /// <summary>Local companies whose attributes are past their freshness window: served only when live research could not fill the request, flagged so they are re-verified.</summary>
+    public int LocalStaleServed { get; set; }
 }
 
 public interface IGroundedCompanyDiscovery
@@ -46,12 +48,13 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
     private readonly List<Candidate> _pool = [];
     private readonly HashSet<string> _poolDomains = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Candidate> _localPool = [];
+    private readonly List<Candidate> _stalePool = [];
     private bool _localLoaded;
     private readonly IIntelligence? _intel;
     private int _next;
 
     private sealed class PlannedQuery { public string Q { get; set; } = ""; public int Page { get; set; } public bool Done { get; set; } }
-    private sealed record Candidate(string Domain, string Title, string Snippet, string Url, string Query, bool Local = false);
+    private sealed record Candidate(string Domain, string Title, string Snippet, string Url, string Query, bool Local = false, bool Stale = false);
 
     public GroundedCompanyDiscovery(IResearchProvider provider, IModelJsonClient model, IResearchStore store, IOptions<ResearchOptions> options, ILogger<GroundedCompanyDiscovery> logger, IIntelligence? intelligence = null)
     {
@@ -67,7 +70,6 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
     {
         var batch = new GroundedBatch();
         var scope = DiscoveryBillingScope.Current;
-        _plan ??= await LoadOrBuildPlanAsync(search, context, ct);
         var reqStart = scope?.ResearchQueriesUsed ?? 0;
         var hitStart = scope?.ResearchCacheHits ?? 0;
 
@@ -84,9 +86,10 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
                     var domain = l.Company.Domain;
                     if (seenDomains.Contains(domain) || !_poolDomains.Add(domain)) continue; // already delivered to this organization or already pooled
                     var snippet = string.Join(" | ", new[] { l.Company.Description, l.Company.Industry, l.Company.Location, l.FreshSignal is null ? null : "Signal: " + l.FreshSignal }.Where(x => !string.IsNullOrWhiteSpace(x)));
-                    _localPool.Add(new Candidate(domain, l.Company.Name, snippet, l.Company.SourceUrl ?? $"https://{domain}/", "local", true));
+                    // Fresh intelligence first; companies whose attributes are stale wait: live research (which refreshes them) gets the first chance to fill the request.
+                    (l.AttributesStale ? _stalePool : _localPool).Add(new Candidate(domain, l.Company.Name, snippet, l.Company.SourceUrl ?? $"https://{domain}/", "local", true, l.AttributesStale));
                 }
-                batch.LocalCandidates = _localPool.Count;
+                batch.LocalCandidates = _localPool.Count + _stalePool.Count;
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogWarning(ex, "Local intelligence lookup failed; continuing with live research"); }
         }
@@ -99,6 +102,9 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
         }
         if (batch.Leads.Count >= wanted) return batch;
         wanted -= batch.Leads.Count;
+
+        // The query plan costs a model call: it is only built (or reloaded from its checkpoint) when live research is actually needed.
+        _plan ??= await LoadOrBuildPlanAsync(search, context, ct);
 
         // Collect until the pool can fill the batch (candidates are cheap; classification keeps only real companies).
         var poolTarget = wanted * 2;
@@ -131,6 +137,13 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             _pool.RemoveRange(0, chunk.Count);
             var leads = await ClassifyAsync(search, chunk, ct);
             foreach (var l in leads) { if (seenDomains.Contains(l.Company.Domain!)) continue; batch.Leads.Add(l); }
+        }
+        // Live research could not fill the request (budget, capacity, no more queries): partial results are valid, so the stale local companies are offered as a flagged fallback.
+        while (batch.Leads.Count < wanted && _stalePool.Count > 0)
+        {
+            var chunk = _stalePool.Take(_options.ClassifyBatchSize).ToList();
+            _stalePool.RemoveRange(0, chunk.Count);
+            foreach (var l in await ClassifyAsync(search, chunk, ct)) { if (seenDomains.Contains(l.Company.Domain!)) continue; batch.Leads.Add(l); batch.LocalAccepted++; batch.LocalStaleServed++; }
         }
         batch.Requests = (scope?.ResearchQueriesUsed ?? 0) - reqStart;
         batch.CacheHits = (scope?.ResearchCacheHits ?? 0) - hitStart;
@@ -218,7 +231,7 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             {
                 Name = name!.Trim(), Domain = cand.Domain, Website = $"https://{cand.Domain}/", Industry = Str(e, "industry"), Location = Str(e, "location"),
                 Description = Str(e, "summary"),
-            }, fit, Str(e, "buySignal"), Str(e, "summary"), cand.Url, cand.Query, cand.Local));
+            }, fit, Str(e, "buySignal"), Str(e, "summary"), cand.Url, cand.Query, cand.Local, cand.Stale));
             if (!cand.Local && _intel is { Enabled: true })
             {
                 // Public facts only (no Fit Score, ICP or search): the identity and description of the company as its search result states them, plus a dated signal when the result shows one.

@@ -33,6 +33,12 @@ public interface IResearchStore
     Task<bool> TryTakeGlobalAsync(int hourlyLimit, int monthlyLimit, DateTimeOffset now, CancellationToken ct);
     /// <summary>Gives a unit back (the provider call failed before being billed).</summary>
     Task ReturnGlobalAsync(DateTimeOffset now, CancellationToken ct);
+    /// <summary>Retention: removes expired entries (results and checkpoints). Returns the number removed.</summary>
+    Task<int> PurgeExpiredAsync(DateTimeOffset now, CancellationToken ct) => Task.FromResult(0);
+    /// <summary>Deletion: removes everything cached for one organization (its partition and its checkpoints).</summary>
+    Task<int> InvalidateOrgAsync(Guid orgId, CancellationToken ct) => Task.FromResult(0);
+    /// <summary>Deletion: removes cached entries that mention a domain or a person, within one organization or, with no organization, everywhere.</summary>
+    Task<int> InvalidateContainingAsync(Guid? orgId, string needle, CancellationToken ct) => Task.FromResult(0);
 }
 
 public sealed class SqlResearchStore : IResearchStore
@@ -77,10 +83,33 @@ public sealed class SqlResearchStore : IResearchStore
         await c.OpenAsync(ct);
         await EnsureAsync(c, ct);
         await c.ExecuteAsync(new CommandDefinition(@"
-            MERGE dbo.ls_research_cache AS t USING (SELECT @K AS k) s ON t.cache_key = s.k
+            MERGE dbo.ls_research_cache WITH (UPDLOCK, HOLDLOCK) AS t USING (SELECT @K AS k) s ON t.cache_key = s.k
             WHEN MATCHED THEN UPDATE SET payload = @P, kind = @Kind, org_id = @Org, created_at = SYSUTCDATETIME(), expires_at = @Exp
             WHEN NOT MATCHED THEN INSERT (cache_key, kind, org_id, payload, expires_at) VALUES (@K, @Kind, @Org, @P, @Exp);",
             new { K = key, Kind = kind, Org = orgId, P = json, Exp = DateTimeOffset.UtcNow.Add(ttl) }, cancellationToken: ct));
+    }
+
+    public async Task<int> PurgeExpiredAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        await using var c = _factory.CreateConnection(); await c.OpenAsync(ct); await EnsureAsync(c, ct);
+        int total = 0, n;
+        do { n = await c.ExecuteAsync(new CommandDefinition("DELETE TOP (2000) FROM dbo.ls_research_cache WHERE expires_at <= @Now", new { Now = now }, cancellationToken: ct)); total += n; } while (n >= 2000);
+        return total;
+    }
+
+    public async Task<int> InvalidateOrgAsync(Guid orgId, CancellationToken ct)
+    {
+        await using var c = _factory.CreateConnection(); await c.OpenAsync(ct); await EnsureAsync(c, ct);
+        return await c.ExecuteAsync(new CommandDefinition("DELETE dbo.ls_research_cache WHERE org_id = @Org", new { Org = orgId }, cancellationToken: ct));
+    }
+
+    public async Task<int> InvalidateContainingAsync(Guid? orgId, string needle, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(needle)) return 0;
+        await using var c = _factory.CreateConnection(); await c.OpenAsync(ct); await EnsureAsync(c, ct);
+        var like = "%" + needle.Trim().Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]") + "%";
+        // A shared (org_id NULL) entry is removed by any request that mentions it; an organization request also covers its own partition.
+        return await c.ExecuteAsync(new CommandDefinition("DELETE dbo.ls_research_cache WHERE payload LIKE @Like AND (@Org IS NULL OR org_id = @Org OR org_id IS NULL)", new { Like = like, Org = orgId }, commandTimeout: 120, cancellationToken: ct));
     }
 
     public async Task<bool> TryTakeGlobalAsync(int hourlyLimit, int monthlyLimit, DateTimeOffset now, CancellationToken ct)

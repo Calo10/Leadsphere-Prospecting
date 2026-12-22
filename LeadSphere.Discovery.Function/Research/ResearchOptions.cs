@@ -13,10 +13,13 @@ public sealed class ResearchOptions
     public bool AllowModelOnlyCompanies { get; set; }
     /// <summary>Days a public search result may be reused across organizations (no tenant data is stored in it).</summary>
     public int CacheDays { get; set; } = 30;
-    /// <summary>Technical ceiling of billable provider requests for one search when no entitlement defines one.</summary>
-    public int MaxQueriesPerSearch { get; set; } = 60;
-    /// <summary>Billable provider requests granted per company of depth (0.25 = 25 requests for depth 100).</summary>
-    public double QueriesPerDepthCompany { get; set; } = 0.25;
+    /// <summary>
+    /// Technical runaway guard for ONE search, not a commercial limit: the commercial limits (searches, depth, Web Research Queries, tokens, budgets) come from the
+    /// organization's Nexa entitlements. Sized from measurement (0.43-1.86 requests per delivered company, depth up to 300) so that it never cuts a plan's depth short.
+    /// </summary>
+    public int MaxQueriesPerSearch { get; set; } = 400;
+    /// <summary>Per-search request guard per company of the plan's depth (1.0 = 100 requests for depth 100): about 1.4x the measured central cost of 0.72 requests per company.</summary>
+    public double QueriesPerDepthCompany { get; set; } = 1.0;
     /// <summary>Share of a search's request budget reserved for company discovery; the rest is for selective contact enrichment.</summary>
     public double DiscoveryShare { get; set; } = 0.8;
     public int ResultsPerQuery { get; set; } = 10;

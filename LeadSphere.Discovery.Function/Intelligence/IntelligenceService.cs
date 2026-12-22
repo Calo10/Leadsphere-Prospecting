@@ -17,6 +17,8 @@ public interface IIntelligence
     /// <summary>Contacts whose employment evidence is inside the freshness window, with only their fresh channels.</summary>
     Task<IReadOnlyList<IntelContact>> GetFreshContactsAsync(Guid orgId, string domain, CancellationToken ct);
     Task RecordContactAsync(Guid orgId, string domain, AiContactData contact, CancellationToken ct);
+    /// <summary>Called when the company's own pages were just read successfully: re-verifies identity and attributes at zero provider cost.</summary>
+    Task RefreshCompanyAsync(Guid orgId, string domain, CancellationToken ct);
     /// <summary>Corporate emails and phones the company published itself (company channels).</summary>
     Task<IReadOnlyList<IntelChannel>> GetCompanyChannelsAsync(Guid orgId, string domain, CancellationToken ct);
     Task RecordCompanyChannelsAsync(Guid orgId, string domain, IEnumerable<string> emails, IEnumerable<string> phones, CancellationToken ct);
@@ -68,14 +70,17 @@ public sealed class IntelligenceService : IIntelligence
 
     public async Task RecordCompanyAsync(Guid orgId, string domain, string name, string? industry, string? location, string? description, string sourceType, string? sourceUrl, string? buySignal, CancellationToken ct)
     {
+        domain = IntelNormalizer.Domain(domain);
         if (!Enabled || string.IsNullOrWhiteSpace(domain)) return;
+        // A company (or organization) that asked not to be recorded again is never re-introduced by live discovery.
+        if (await _store.IsSuppressedAsync(orgId, domain, null, ct)) return;
         var policy = _o.PolicyFor(sourceType);
         if (!policy.CanStore) return;
         var now = _now();
         var isGlobal = GlobalCompanies && policy.ReuseCrossTenant;
         var company = new IntelCompany
         {
-            Scope = isGlobal ? IntelScope.Global : IntelScope.Org, OrgId = isGlobal ? null : orgId, Domain = domain.ToLowerInvariant(), Name = name.Trim(), Industry = industry, Location = location,
+            Scope = isGlobal ? IntelScope.Global : IntelScope.Org, OrgId = isGlobal ? null : orgId, Domain = domain, Name = name.Trim(), Industry = industry, Location = location,
             Description = description is { Length: > 1000 } d ? d[..1000] : description, SourceType = sourceType, SourceUrl = sourceUrl, FirstSeenAt = now,
             IdentityVerifiedAt = now, AttributesVerifiedAt = now, ExpiresAt = now.AddDays(policy.RetentionDays),
         };
@@ -85,11 +90,19 @@ public sealed class IntelligenceService : IIntelligence
             await _store.UpsertSignalAsync(new IntelSignal { Domain = company.Domain, Summary = buySignal.Trim(), EvidenceUrl = sourceUrl, ObservedAt = now, ValidUntil = now.AddDays(_o.BuyingSignalDays), Scope = company.Scope, OrgId = company.OrgId }, ct);
     }
 
+    public async Task RefreshCompanyAsync(Guid orgId, string domain, CancellationToken ct)
+    {
+        if (!Enabled) return;
+        var now = _now();
+        await _store.TouchCompanyAsync(orgId, GlobalCompanies, IntelNormalizer.Domain(domain), now, now.AddDays(_o.PolicyFor(IntelSources.CompanySite).RetentionDays), ct);
+    }
+
     public async Task<IReadOnlyList<IntelContact>> GetFreshContactsAsync(Guid orgId, string domain, CancellationToken ct)
     {
         if (!Enabled) return [];
         var now = _now();
-        var rows = await _store.GetContactsAsync(orgId, GlobalContacts, domain.ToLowerInvariant(), ct);
+        domain = IntelNormalizer.Domain(domain);
+        var rows = await _store.GetContactsAsync(orgId, GlobalContacts, domain, ct);
         var result = new List<IntelContact>();
         foreach (var c in rows.GroupBy(r => r.FullName.ToLowerInvariant()).Select(g => g.OrderByDescending(r => r.Scope == IntelScope.Org).First()))
         {
@@ -108,6 +121,8 @@ public sealed class IntelligenceService : IIntelligence
     public async Task RecordContactAsync(Guid orgId, string domain, AiContactData contact, CancellationToken ct)
     {
         if (!Enabled || contact.Provenance is not { } pv || string.IsNullOrWhiteSpace(contact.FullName) || string.IsNullOrWhiteSpace(pv.Evidence)) return;
+        domain = IntelNormalizer.Domain(domain);
+        if (await _store.IsSuppressedAsync(orgId, domain, contact.FullName, ct)) return;
         var site = _o.PolicyFor(IntelSources.CompanySite);
         if (!site.CanStore) return;
         var now = _now();
@@ -124,7 +139,7 @@ public sealed class IntelligenceService : IIntelligence
 
         IntelContact Build(IntelScope scope, IEnumerable<IntelChannel> chans) => new()
         {
-            Scope = scope, OrgId = scope == IntelScope.Org ? orgId : null, Domain = domain.ToLowerInvariant(), FullName = contact.FullName!, Title = contact.JobTitle, Department = pv.Department, Seniority = pv.Seniority,
+            Scope = scope, OrgId = scope == IntelScope.Org ? orgId : null, Domain = domain, FullName = contact.FullName!, Title = contact.JobTitle, Department = pv.Department, Seniority = pv.Seniority,
             Location = pv.Location, EvidenceQuote = pv.Evidence, EvidenceUrl = pv.SourceUrl, SourceType = IntelSources.CompanySite, FirstSeenAt = now, VerifiedAt = now, ExpiresAt = now.AddDays(site.RetentionDays), Channels = chans.ToList(),
         };
 
@@ -137,8 +152,9 @@ public sealed class IntelligenceService : IIntelligence
     public async Task<IReadOnlyList<IntelChannel>> GetCompanyChannelsAsync(Guid orgId, string domain, CancellationToken ct)
     {
         if (!Enabled) return [];
-        var rows = await _store.SearchCompaniesAsync(orgId, GlobalCompanies, [domain.ToLowerInvariant()], 1, 5, ct);
-        return rows.Where(r => r.Domain == domain.ToLowerInvariant()).OrderByDescending(r => r.Scope == IntelScope.Org).FirstOrDefault()?.Channels ?? [];
+        domain = IntelNormalizer.Domain(domain);
+        var rows = await _store.SearchCompaniesAsync(orgId, GlobalCompanies, [domain], 1, 5, ct);
+        return rows.Where(r => r.Domain == domain).OrderByDescending(r => r.Scope == IntelScope.Org).FirstOrDefault()?.Channels ?? [];
     }
 
     public async Task RecordCompanyChannelsAsync(Guid orgId, string domain, IEnumerable<string> emails, IEnumerable<string> phones, CancellationToken ct)
@@ -148,7 +164,7 @@ public sealed class IntelligenceService : IIntelligence
         var channels = emails.Select(e => new IntelChannel { Kind = "email", Value = e, Class = "corporate", SourceType = IntelSources.CompanySite, VerifiedAt = now })
             .Concat(phones.Select(p => new IntelChannel { Kind = "phone", Value = p, Class = "corporate", SourceType = IntelSources.CompanySite, VerifiedAt = now })).ToList();
         if (channels.Count == 0) return;
-        domain = domain.ToLowerInvariant();
+        domain = IntelNormalizer.Domain(domain);
         await _store.SetCompanyChannelsAsync(IntelScope.Org, orgId, domain, channels, ct);
         if (GlobalCompanies && _o.PolicyFor(IntelSources.CompanySite).ReuseCrossTenant)
             await _store.SetCompanyChannelsAsync(IntelScope.Global, null, domain, channels, ct);

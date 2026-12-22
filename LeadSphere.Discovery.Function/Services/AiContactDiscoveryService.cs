@@ -215,7 +215,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
             inserted += count;
             if (count > 0) withContacts++;
             if (_intel is { Enabled: true } && c.Reused is null && c.Status == "ok")
-                try { await _intel.RecordCompanyChannelsAsync(message.OrgId, c.Target.Domain, c.Evidence.Emails.Where(e => GenericEmailFilter.IsGeneric(e) && (e.EndsWith("@" + c.Evidence.Domain) || e.EndsWith("." + c.Evidence.Domain))).Take(3), c.Evidence.Phones.Values.Take(2), cancellationToken); }
+                try { await _intel.RefreshCompanyAsync(message.OrgId, c.Target.Domain, cancellationToken); await _intel.RecordCompanyChannelsAsync(message.OrgId, c.Target.Domain, c.Evidence.Emails.Where(e => GenericEmailFilter.IsGeneric(e) && (e.EndsWith("@" + c.Evidence.Domain) || e.EndsWith("." + c.Evidence.Domain))).Take(3), c.Evidence.Phones.Values.Take(2), cancellationToken); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { _logger.LogDebug(ex, "Intelligence channel write-back failed for {Domain}", c.Target.Domain); }
             await MarkAsync(message.OrgId, c, count, cancellationToken);
         }

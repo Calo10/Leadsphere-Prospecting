@@ -37,6 +37,14 @@ public sealed class IntelOptions
     public int BuyingSignalDays { get; set; } = 30;
 
     public int MaxLocalCandidates { get; set; } = 80;
+
+    // Retention and deletion (background job "IntelligenceRetentionFunction"). Cleanup only ever deletes intelligence rows, never CRM tables.
+    /// <summary>Run the scheduled cleanup (expired intelligence, expired research cache, processed deletion requests). Safe to leave on: it only removes our own derived copies.</summary>
+    public bool RetentionEnabled { get; set; } = true;
+    public int PurgeBatchSize { get; set; } = 2000;
+    public int DeletionBatchSize { get; set; } = 25;
+    /// <summary>Audit rows hold counts, domains and a hash of any person's name (never the name) for this long.</summary>
+    public int AuditRetentionDays { get; set; } = 730;
     public int MinTermMatches { get; set; } = 1;
 
     public Dictionary<string, SourcePolicy> Sources { get; set; } = new()
@@ -46,7 +54,17 @@ public sealed class IntelOptions
         [IntelSources.LinkedInSearchResult] = new() { CanStore = true, ReuseCrossTenant = false, RetentionDays = 180, Note = "LinkedIn data is never shared across organizations." },
     };
 
-    public SourcePolicy PolicyFor(string source) => Sources.TryGetValue(source, out var p) ? p : new SourcePolicy { CanStore = false };
+    public SourcePolicy PolicyFor(string source)
+    {
+        if (!Sources.TryGetValue(source, out var p)) return new SourcePolicy { CanStore = false };
+        // LinkedIn-derived data is never shareable, whatever the configuration says: no storage or reuse right for it has been confirmed.
+        return source == IntelSources.LinkedInSearchResult && p.ReuseCrossTenant
+            ? new SourcePolicy { CanStore = p.CanStore, ReuseCrossTenant = false, RetentionDays = p.RetentionDays, Note = p.Note }
+            : p;
+    }
+
+    /// <summary>Retention (days) per source, used by the cleanup so a shortened policy also applies to rows already stored.</summary>
+    public IReadOnlyDictionary<string, int> RetentionBySource() => Sources.ToDictionary(kv => kv.Key, kv => Math.Max(1, kv.Value.RetentionDays));
 }
 
 /// <summary>
@@ -116,4 +134,48 @@ public sealed class IntelSignal
     public DateTimeOffset ValidUntil { get; set; }
     public IntelScope Scope { get; set; }
     public Guid? OrgId { get; set; }
+}
+
+
+/// <summary>A request to remove derived intelligence. It never touches CRM tables (companies, contacts, leads, lists, notes), which belong to the customer.</summary>
+public sealed class IntelDeletionRequest
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    /// <summary>organization | company | contact</summary>
+    public string Kind { get; set; } = "company";
+    /// <summary>Owner whose copy is removed. Null on a company/contact request = every scope (a company opt-out or a data-subject erasure).</summary>
+    public Guid? OrgId { get; set; }
+    public string? Domain { get; set; }
+    public string? ContactName { get; set; }
+    /// <summary>Block the same data from being recorded again. Default on for erasure; a customer simply deleting its own CRM record does not suppress.</summary>
+    public bool Suppress { get; set; }
+    /// <summary>Short reason code (crm_delete, data_subject, company_optout, account_closed). Never free text with personal data.</summary>
+    public string Reason { get; set; } = "";
+    public DateTimeOffset RequestedAt { get; set; } = DateTimeOffset.UtcNow;
+    public string Status { get; set; } = "pending";
+
+    public static string ContactKey(string? name) => (name ?? "").Trim().ToLowerInvariant();
+}
+
+public sealed record PurgeResult(int Companies, int Contacts, int Signals, int Suppressions = 0, int Audit = 0)
+{
+    public int Total => Companies + Contacts + Signals + Suppressions + Audit;
+}
+
+public sealed class IntelAudit
+{
+    public long Id { get; set; }
+    public DateTimeOffset At { get; set; }
+    public string Action { get; set; } = "";
+    public Guid? RequestId { get; set; }
+    public Guid? OrgId { get; set; }
+    public string? Kind { get; set; }
+    public string? Domain { get; set; }
+    /// <summary>First 16 hex chars of SHA-256 of the normalized name: lets an erasure be proven without keeping the name.</summary>
+    public string? ContactHash { get; set; }
+    public int Companies { get; set; }
+    public int Contacts { get; set; }
+    public int Signals { get; set; }
+    public int CacheRows { get; set; }
+    public string? Details { get; set; }
 }

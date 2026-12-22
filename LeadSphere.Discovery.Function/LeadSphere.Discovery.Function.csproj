@@ -9,6 +9,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Intelligence\Sql\0*.sql" />
+    <EmbeddedResource Include="Intelligence\Sql\rollback-intel.sql" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="LeadSphere.Discovery.Function.Tests" />
   </ItemGroup>
 

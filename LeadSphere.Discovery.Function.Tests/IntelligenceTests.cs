@@ -281,8 +281,8 @@ public class IntelligenceTests
         var now = DateTimeOffset.UtcNow;
         var w = new World { Clock = () => now };
         await w.Service().RecordCompanyAsync(Guid.NewGuid(), "a.org", "A", null, null, null, IntelSources.SearchResult, null, null, default);
-        (await w.Intel.PurgeExpiredAsync(now.AddDays(10), default)).Should().Be(0);
-        (await w.Intel.PurgeExpiredAsync(now.AddDays(w.Options.Sources[IntelSources.SearchResult].RetentionDays + 1), default)).Should().Be(1);
+        (await w.Intel.PurgeAsync(now.AddDays(10), w.Options.RetentionBySource(), 730, 1000, default)).Total.Should().Be(0);
+        (await w.Intel.PurgeAsync(now.AddDays(w.Options.Sources[IntelSources.SearchResult].RetentionDays + 1), w.Options.RetentionBySource(), 730, 1000, default)).Companies.Should().Be(1);
     }
 
     [Fact]
