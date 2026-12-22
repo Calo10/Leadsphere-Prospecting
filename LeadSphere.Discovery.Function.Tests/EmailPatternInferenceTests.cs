@@ -55,4 +55,14 @@ public class EmailPatternInferenceTests
         var json = LeadSphere.Discovery.Function.Infrastructure.MetadataBuilder.ForContact(null, 0.8, null, p)!;
         json.Should().Contain("\"outreachEligibleEmail\":false").And.Contain("inferredEmail").And.Contain("potential");
     }
+
+    [Fact]
+    public void Assumed_pattern_is_first_last_with_no_support_and_applies_to_a_full_name()
+    {
+        var p = EmailPatternInference.Assume();
+        Assert.Equal("first.last", p.Name);
+        Assert.Equal(0, p.Support);
+        Assert.Equal("jane.doe@acme.com", EmailPatternInference.Apply(p, "Jane Doe", "ACME.com"));
+        Assert.Null(EmailPatternInference.Apply(p, "Madonna", "acme.com"));
+    }
 }
