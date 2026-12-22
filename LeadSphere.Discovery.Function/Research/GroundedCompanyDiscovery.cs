@@ -127,13 +127,16 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             + "First decide which side the ICP describes. If it describes companies that SELL something (vendors, agencies, studios), use their own service wording as the sub-type. If it describes BUYERS or companies with a need, "
             + "do NOT query the vendors that serve them: query the buyers' own about pages. Never use the words best, top, list, ranking, directory or 'companies in'. Reply JSON: {\"queries\":[\"...\"]} ordered from most to least "
             + "likely to return distinct matching organizations.";
-        var user = $"Profile:\n{icp}\n\nWrite {_options.PlannedQueries} queries.";
+        // Measured: one about-us query plus its follow-up pages yields ~5 companies, so the plan must be wide enough for the plan's depth (a 13-query plan ended at 73 of 100).
+        var depthTarget = DiscoveryBillingScope.Current?.MaxCompanies ?? 0;
+        var planned = Math.Clamp(Math.Max(_options.PlannedQueries, (int)Math.Ceiling(depthTarget / 5.0) + 2), 1, 60);
+        var user = $"Profile:\n{icp}\n\nWrite {planned} queries.";
         var queries = new List<string>();
         using (var doc = await _model.CompleteAsync("ai_queries", system, user, 1500, ct))
             if (doc is not null && doc.RootElement.TryGetProperty("queries", out var arr) && arr.ValueKind == JsonValueKind.Array)
                 foreach (var e in arr.EnumerateArray())
                     if (e.ValueKind == JsonValueKind.String && e.GetString() is { Length: >= 8 } q) queries.Add(q.Trim());
-        var plan2 = queries.Distinct(StringComparer.OrdinalIgnoreCase).Take(_options.PlannedQueries).Select(q => new PlannedQuery { Q = q }).ToList();
+        var plan2 = queries.Distinct(StringComparer.OrdinalIgnoreCase).Take(planned).Select(q => new PlannedQuery { Q = q }).ToList();
         if (plan2.Count == 0)
             plan2 = WebSearchQueryBuilder.BuildQueries(search, 6).Select(q => new PlannedQuery { Q = q }).ToList();
         _plan = plan2;
