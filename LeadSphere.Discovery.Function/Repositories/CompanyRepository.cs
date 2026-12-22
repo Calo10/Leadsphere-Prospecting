@@ -29,6 +29,9 @@ public interface ICompanyRepository
     /// <summary>Stored prospects (companies) of the organization.</summary>
     Task<long> CountAsync(Guid orgId, CancellationToken cancellationToken) => Task.FromResult(0L);
 
+    /// <summary>Companies already stored for this search (earlier deliveries of a sliced search included).</summary>
+    Task<int> CountBySearchAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken) => Task.FromResult(0);
+
     /// <summary>Companies of this search whose contact discovery has not finished yet (no marker): resumable after a redelivery or a time budget.</summary>
     Task<IReadOnlyList<PendingContactCompany>> GetPendingContactCompaniesAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<PendingContactCompany>>([]);
@@ -161,6 +164,13 @@ public sealed class CompanyRepository : ICompanyRepository
         }, cancellationToken: cancellationToken);
 
         return await connection.ExecuteScalarAsync<Guid>(command);
+    }
+
+    public async Task<int> CountBySearchAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken)
+    {
+        await using var connection = _connectionFactory.CreateConnection();
+        return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            "SELECT COUNT(1) FROM ls_companies WHERE org_id = @OrgId AND search_id = @SearchId", new { OrgId = orgId, SearchId = searchId }, cancellationToken: cancellationToken));
     }
 
     public async Task<IReadOnlyList<PendingContactCompany>> GetPendingContactCompaniesAsync(Guid orgId, Guid searchId, CancellationToken cancellationToken)

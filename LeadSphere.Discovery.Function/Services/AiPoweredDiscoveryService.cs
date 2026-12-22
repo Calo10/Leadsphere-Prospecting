@@ -25,6 +25,9 @@ public interface IAiPoweredDiscoveryService
 /// Claude-style AIPowered discovery: only Azure OpenAI (leadsphere-discovery) research loops.
 /// No SerpAPI / Bing / Google CSE / scrape web-search path.
 /// </summary>
+/// <summary>The delivery used its time slice; progress is checkpointed and the message must be abandoned for redelivery.</summary>
+public sealed class ResearchSliceElapsedException : Exception { public ResearchSliceElapsedException() : base("Research slice elapsed; resumable.") { } }
+
 public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 {
     private readonly ICompanyRepository _companies;
@@ -88,6 +91,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             ? maxCompanies
             : Math.Clamp(_options.MinCompaniesTarget, 1, maxCompanies);
 
+        var sliceClock = System.Diagnostics.Stopwatch.StartNew();
         var companiesInserted = 0;
         var contactsInserted = 0;
         var seenDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -160,8 +164,21 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 contactsInserted += await RunContactStageAsync(carried.Select(c => new ContactTarget(c.Id, c.Name, c.Domain, c.FitScore, c.BuySignal, c.AiSummary, null, null)).ToList());
         }
 
+        // Redelivery of a sliced hybrid search: what earlier deliveries stored counts toward the target (the plan checkpoint continues the research).
+        if (hybridOn)
+        {
+            var existing = await _companies.CountBySearchAsync(message.OrgId, message.SearchId, cancellationToken);
+            companiesInserted = Math.Min(existing, maxCompanies);
+        }
+        var slicedOut = false;
+
         for (var batch = 1; batch <= maxBatches && companiesInserted < maxCompanies; batch++)
         {
+            if (hybridOn && sliceClock.Elapsed.TotalSeconds > Math.Max(60, _options.SliceSeconds) && message.DeliveryCount <= _options.MaxSliceDeliveries)
+            {
+                slicedOut = true;
+                break;
+            }
             cancellationToken.ThrowIfCancellationRequested();
             if (await tryAbort(message, companiesInserted, contactsInserted, cancellationToken))
                 return (companiesInserted, contactsInserted);
@@ -368,6 +385,14 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
             var leftovers = await _companies.GetPendingContactCompaniesAsync(message.OrgId, message.SearchId, cancellationToken);
             contactsPending = 0;
             contactsInserted += await RunContactStageAsync(leftovers.Select(c => new ContactTarget(c.Id, c.Name, c.Domain, c.FitScore, c.BuySignal, c.AiSummary, null, null)).ToList());
+        }
+        if (slicedOut && contactStageOn && !contactDenied)
+        {
+            // Checkpoint reached: finish the contacts of the companies already stored, then hand the rest of the research to the next delivery.
+            var carriedOver = await _companies.GetPendingContactCompaniesAsync(message.OrgId, message.SearchId, cancellationToken);
+            contactsInserted += await RunContactStageAsync(carriedOver.Select(c => new ContactTarget(c.Id, c.Name, c.Domain, c.FitScore, c.BuySignal, c.AiSummary, null, null)).ToList());
+            _logger.LogInformation("AIPoweredSearch {SearchId} slice of {Seconds}s elapsed after {Companies} companies; continuing in the next delivery", search.Id, (int)sliceClock.Elapsed.TotalSeconds, companiesInserted);
+            throw new ResearchSliceElapsedException();
         }
         var limited = researchLimitation is not null && researchLimitation != "queries_exhausted" && companiesInserted < minTarget;
         await ReportStageAsync(contactDenied || contactsPending > 0 || limited ? JobStages.PartiallyCompleted : JobStages.Completed);

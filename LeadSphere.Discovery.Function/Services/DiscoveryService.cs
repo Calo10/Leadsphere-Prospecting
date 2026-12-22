@@ -502,6 +502,10 @@ public sealed class DiscoveryService : IDiscoveryService
         {
             throw;
         }
+        catch (ResearchSliceElapsedException)
+        {
+            throw; // checkpointed: the trigger abandons the message and Service Bus redelivers it; the job stays running
+        }
         catch (Nexa.Billing.Client.BillingDeniedException denied)
         {
             // Billing restriction (tokens, provider budget, access): stop new paid work, keep what was saved, never retry in a loop.

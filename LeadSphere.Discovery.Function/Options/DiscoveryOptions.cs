@@ -105,6 +105,11 @@ public sealed class AIPoweredSearchOptions
 {
     public const string SectionName = "AIPoweredSearch";
 
+    /// <summary>Wall-clock slice of one delivery of a hybrid search. After it the job checkpoints and the message is abandoned so Service Bus redelivers it
+    /// (no message lock has to survive a whole deep search). The last allowed deliveries never slice, so a job always finishes.</summary>
+    public int SliceSeconds { get; set; } = 1200;
+    public int MaxSliceDeliveries { get; set; } = 8;
+
     public int MaxCompaniesPerSearch { get; set; } = 500;
     public int MinCompaniesTarget { get; set; } = 500;
     /// <summary>Companies requested from the model per research batch (keep modest so JSON is not truncated).</summary>
