@@ -102,6 +102,10 @@ internal static class MetadataBuilder
             payload["seniority"] = provenance.Seniority;
             payload["location"] = provenance.Location;
             payload["dataStatus"] = new { email = provenance.EmailStatus, phone = provenance.PhoneStatus, linkedIn = provenance.LinkedInStatus };
+            if (provenance.InferredEmail is not null)
+                payload["inferredEmail"] = new { value = provenance.InferredEmail, pattern = provenance.EmailPattern, basis = provenance.EmailPatternExample };
+            // Automated outreach may use only an address found on a public page or individually verified; inferences and potential matches never qualify.
+            payload["outreachEligibleEmail"] = provenance.EmailStatus is "published" or "verified";
             payload["verifiedAt"] = provenance.VerifiedAt;
         }
 

@@ -195,6 +195,12 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                         validation = null;
                     }
                 }
+                if (contact.Provenance?.InferredEmail is { } inferred)
+                {
+                    // MX only proves the domain can receive mail: the address stays an inference either way, but a domain that cannot receive mail has none.
+                    var mx = await _emailValidation.ValidateAsync(inferred, cancellationToken);
+                    if (!mx.HasMxRecord) { contact.Provenance.InferredEmail = null; contact.Provenance.EmailPattern = null; contact.Provenance.EmailPatternExample = null; contact.Provenance.EmailStatus = "unavailable"; }
+                }
                 if (await _contacts.InsertEvidenceContactAsync(message.OrgId, message.SearchId, c.Target.CompanyId, contact, validation, locationHint, cancellationToken))
                     count++;
             }
@@ -240,7 +246,7 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                     var url = LinkedInLookup.Match(set.Results, contact.FullName!, company.Name, company.Domain);
                     if (url is null) continue;
                     contact.LinkedInUrl = url;
-                    contact.Provenance!.LinkedInStatus = "search_result";
+                    contact.Provenance!.LinkedInStatus = "potential";
                     contact.Provenance.Confidence = Math.Min(0.95, contact.Provenance.Confidence + 0.05);
                 }
             }
@@ -300,8 +306,8 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                     Seniority = fit.Seniority.ToString().ToLowerInvariant(),
                     Location = v.Location,
                     EmailStatus = v.Email is null ? "unavailable" : "published",
-                    PhoneStatus = v.Phone is null ? "unavailable" : "published",
-                    LinkedInStatus = v.LinkedInUrl is null ? "unavailable" : "published",
+                    PhoneStatus = v.Phone is null ? "unavailable" : "direct",
+                    LinkedInStatus = v.LinkedInUrl is null ? "unavailable" : "verified",
                     FitScore100 = fit.Score,
                     FitReason = fit.Reason,
                     Confidence = Math.Min(0.95, confidence),
@@ -309,6 +315,19 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
                 },
             });
         }
+        // Probable emails: only from a pattern the company itself published for an identified person, one address per person, labelled "inferred".
+        var pattern = EmailPatternInference.Observe(verified.Where(v => v.Email is not null).Select(v => (v.FullName, v.Email!)), c.Target.Domain);
+        if (pattern is not null)
+            foreach (var contact in result.Where(r => string.IsNullOrWhiteSpace(r.Email)))
+            {
+                var guess = EmailPatternInference.Apply(pattern, contact.FullName!, c.Target.Domain);
+                if (guess is null) continue;
+                contact.Provenance!.InferredEmail = guess;
+                contact.Provenance.EmailPattern = pattern.Name;
+                contact.Provenance.EmailPatternExample = pattern.ExampleEmail;
+                contact.Provenance.EmailStatus = "inferred";
+            }
+
         return result.OrderByDescending(x => x.Provenance!.FitScore100).ThenByDescending(x => x.Provenance!.Confidence).Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
     }
 

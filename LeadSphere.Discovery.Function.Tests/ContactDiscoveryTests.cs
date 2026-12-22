@@ -343,8 +343,10 @@ public class AiContactDiscoveryServiceTests
         jane.Provenance.FitScore100.Should().BeGreaterThanOrEqualTo(85);
         jane.FitScore.Should().BeApproximately(jane.Provenance.FitScore100 / 100.0, 0.011);
         var john = contacts.Stored.Single(c => c.FullName == "John Smith");
-        john.Email.Should().BeNull("john.smith@acme.com is a guess");
-        john.Provenance!.EmailStatus.Should().Be("unavailable");
+        john.Email.Should().BeNull("john.smith@acme.com is not published: it is never stored as the contact's email");
+        john.Provenance!.EmailStatus.Should().Be("inferred", "the company publishes jane's address, which supports a labelled first.last inference");
+        john.Provenance.InferredEmail.Should().Be("john.smith@acme.com");
+        john.Provenance.EmailPatternExample.Should().Be(jane.Email);
         john.Provenance.FitScore100.Should().BeLessThan(jane.Provenance.FitScore100);
         stages.Should().ContainInOrder(JobStages.FindingDecisionMakers, JobStages.CalculatingFit, JobStages.EnrichingContacts);
 
