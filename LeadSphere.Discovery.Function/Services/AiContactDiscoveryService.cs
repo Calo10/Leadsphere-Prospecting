@@ -234,12 +234,17 @@ public sealed class AiContactDiscoveryService : IAiContactDiscoveryService
         var scope = DiscoveryBillingScope.Current;
         // One request per COMPANY: the query names up to LinkedInLookupNamesPerQuery of its best contacts, and every returned profile is matched
         // against each of them (full name in the title + company). Companies are served best contact first, within the search's research budget.
-        var groups = items
+        var eligible = items
             .Where(i => string.IsNullOrWhiteSpace(i.contact.LinkedInUrl) && (i.contact.Provenance?.FitScore100 ?? 0) >= _researchOptions.LinkedInLookupMinFit)
-            .GroupBy(i => i.company.CompanyId)
-            .Select(g => g.OrderByDescending(i => i.contact.Provenance!.FitScore100).Take(Math.Max(1, _researchOptions.LinkedInLookupNamesPerQuery)).ToList())
-            .OrderByDescending(g => g[0].contact.Provenance!.FitScore100)
-            .Take(_researchOptions.LinkedInLookupsPerSearch);
+            .OrderByDescending(i => i.contact.Provenance!.FitScore100);
+        // Per person (default): one request each, best fit first. Per company (LinkedInLookupPerPerson=false): one request naming up to LinkedInLookupNamesPerQuery people.
+        var groups = _researchOptions.LinkedInLookupPerPerson
+            ? eligible.Select(i => new List<(ContactTarget company, AiContactData contact)> { i }).Take(_researchOptions.LinkedInLookupsPerSearch)
+            : eligible
+                .GroupBy(i => i.company.CompanyId)
+                .Select(g => g.Take(Math.Max(1, _researchOptions.LinkedInLookupNamesPerQuery)).ToList())
+                .OrderByDescending(g => g[0].contact.Provenance!.FitScore100)
+                .Take(_researchOptions.LinkedInLookupsPerSearch);
         foreach (var group in groups)
         {
             if (ct.IsCancellationRequested || scope?.ResearchBudgetExhausted == true) break;
