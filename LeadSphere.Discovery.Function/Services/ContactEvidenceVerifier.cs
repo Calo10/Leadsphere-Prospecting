@@ -148,14 +148,15 @@ public static class ContactEvidenceVerifier
     }
 
     /// <summary>Normalizes <paramref name="raw"/> (lower-case, no accents, single spaces) keeping, for every normalized character, its index in the raw text.</summary>
-    internal static (string Normalized, int[] Map) NormalizeWithMap(string raw)
+    public static (string Normalized, int[] Map) NormalizeWithMap(string raw)
     {
         var sb = new System.Text.StringBuilder(raw.Length);
         var map = new List<int>(raw.Length);
         var lastSpace = true;
         for (var i = 0; i < raw.Length; i++)
         {
-            var decomposed = raw[i].ToString().Normalize(System.Text.NormalizationForm.FormD);
+            // Surrogate halves (emoji, broken scraped text) cannot be normalized on their own: they act as separators.
+            var decomposed = char.IsSurrogate(raw[i]) ? " " : raw[i].ToString().Normalize(System.Text.NormalizationForm.FormD);
             foreach (var c in decomposed)
             {
                 if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.NonSpacingMark) continue;

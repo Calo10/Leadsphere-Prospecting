@@ -71,12 +71,12 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             var q = _plan.FirstOrDefault(p => !p.Done);
             if (q is null) { batch.Limitation = "queries_exhausted"; break; }
             var ctx = new WebSearchContext { Location = context?.Location, CountryCode = context?.CountryCode ?? "us", Language = context?.Language ?? "en", Start = q.Page == 0 ? null : q.Page * _options.ResultsPerQuery };
-            var set = await _provider.SearchAsync(q.Q, ctx, ct);
+            var set = await _provider.SearchAsync(WithExclusions(q.Q), ctx, ct);
             if (set.Limitation is not null) { batch.Limitation = set.Limitation; break; }
             var fresh = 0;
             foreach (var r in set.Results)
             {
-                var domain = DomainNormalizer.ExtractDomain(r.Url);
+                var domain = CompanyHost(DomainNormalizer.ExtractDomain(r.Url));
                 if (domain is null || seenDomains.Contains(domain) || !_poolDomains.Add(domain)) continue;
                 _pool.Add(new Candidate(domain, r.Title, r.Snippet ?? "", r.Url, q.Q));
                 fresh++;
@@ -119,10 +119,14 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             if (!string.IsNullOrWhiteSpace(search.Criteria.Location)) icp.Append(" Location: ").Append(search.Criteria.Location).Append('.');
             if (!string.IsNullOrWhiteSpace(search.Criteria.Tags)) icp.Append(" Tags: ").Append(search.Criteria.Tags).Append('.');
         }
-        var system = "You plan web searches for B2B prospecting. Given an ideal customer profile, write Google queries that make the search results be the WEBSITES OF "
-            + "INDIVIDUAL COMPANIES matching the profile (their own home/services pages), not articles, rankings, directories, job boards or marketplaces. "
-            + "Vary the angle (service, vertical, region/city, company stage, buying signal, language of the target market). Never include operators that exclude the "
-            + "company's own site. Reply JSON: {\"queries\":[\"...\"]} ordered from most to least likely to return distinct companies.";
+        var system = "You plan web searches for B2B prospecting. Given an ideal customer profile (ICP), write plain Google queries (no quotation marks, no operators) "
+            + "whose results are the WEBSITES OF INDIVIDUAL COMPANIES that match the ICP, not articles, rankings, directories, job boards or marketplaces. "
+            + "First decide which side the ICP describes. If it describes companies that SELL something (vendors, agencies, studios), query their own service pages by "
+            + "service, vertical, city and country. If it describes BUYERS or companies with a need (hiring, expanding, adopting a technology), do NOT query the vendors "
+            + "that serve them: query the buyers' own pages: mostly industry vertical + city/region + company type (so results are company home/about pages of mid-size and "
+            + "smaller operators, not famous enterprises), plus at most a quarter of queries on observable signals (careers pages for the relevant roles). "
+            + "Write each query as a phrase the company itself would use on its own site (for example 'we are a fintech company headquartered in New York building payments software'), never as a request for lists: avoid the words best, top, list, ranking, companies in. Vary vertical, city/region, company size words and language of the target market. Reply JSON: {\"queries\":[\"...\"]} ordered from most to least "
+            + "likely to return distinct matching companies.";
         var user = $"Profile:\n{icp}\n\nWrite {_options.PlannedQueries} queries.";
         var queries = new List<string>();
         using (var doc = await _model.CompleteAsync("ai_queries", system, user, 1500, ct))
@@ -147,9 +151,11 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
     {
         var icp = SearchFeedbackSignals.OriginalProfile(search.ProfileDescription);
         var system = "You classify REAL web search results for B2B prospecting. Use ONLY the title, snippet and domain given; never add facts that are not there. "
-            + "For each result decide if it is the own website of ONE operating company (not an article, ranking, directory, review site, job board, marketplace, "
-            + "government/education page, or a page about many companies). If yes give: name (as the site names itself), industry, location only if stated, "
-            + "sizeHint only if stated, fit 0..1 against the profile, buySignal only if the snippet shows one (hiring, funding, expansion...), summary one short sentence. "
+            + "For each result decide if it is the own website of ONE operating company (not an article, ranking, directory, review site, third-party job board, marketplace, forum, "
+            + "government/education page, PDF, or a page about many companies). A careers/jobs page hosted on a company's own domain counts as that company's website. If yes give: name (as the site names itself), industry, location only if stated, "
+            + "fit 0..1 against the profile, buySignal only if the snippet shows one (hiring, funding, expansion...), summary one short sentence. "
+            + "If size or stage is not stated, do not penalize it (use 0.4-0.6 when the type matches). Fit must respect WHICH SIDE the profile describes: if the profile describes buyers/companies with a need and this company is a vendor that sells that service, "
+            + "or the reverse, fit is 0.1 or lower. A company that fits the profile only loosely gets 0.3-0.5; a clear match 0.7+. "
             + "Reply JSON: {\"results\":[{\"i\":0,\"company\":true,\"name\":\"\",\"industry\":null,\"location\":null,\"fit\":0.0,\"buySignal\":null,\"summary\":\"\"}]} "
             + "with one item per input index.";
         var sb = new StringBuilder("Profile: " + icp + "\n\nResults:\n");
@@ -175,6 +181,31 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             }, fit, Str(e, "buySignal"), Str(e, "summary"), cand.Url, cand.Query));
         }
         return list;
+    }
+
+    /// <summary>Directories, rankings and encyclopedias are never the answer: they are excluded in the query itself, which costs nothing extra.</summary>
+    internal static string WithExclusions(string query) =>
+        query.Contains(" -best", StringComparison.OrdinalIgnoreCase) ? query : query.Trim() + " -best -top -list -ranking -clutch -wikipedia -reddit";
+
+    private static readonly string[] JobBoardSuffixes =
+    [
+        "myworkdayjobs.com", "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com", "icims.com", "workable.com", "jobvite.com", "bamboohr.com",
+        "indeed.com", "glassdoor.com", "ziprecruiter.com", "wellfound.com", "builtin.com", "dice.com", "monster.com", "reddit.com", "quora.com", "medium.com",
+        "wikipedia.org", "youtube.com", "github.com", "scribd.com", "studocu.com", "wordpress.com", "blogspot.com",
+    ];
+
+    private static readonly string[] CareerPrefixes = ["careers.", "career.", "jobs.", "mycareer.", "apply.", "recruiting.", "talent."];
+
+    /// <summary>The company's own site: career/job sub-hosts collapse to the main domain and job boards/forums/blogs are not companies.</summary>
+    internal static string? CompanyHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return null;
+        host = host.Trim().ToLowerInvariant();
+        if (JobBoardSuffixes.Any(x => host == x || host.EndsWith("." + x, StringComparison.Ordinal))) return null;
+        foreach (var prefix in CareerPrefixes)
+            if (host.StartsWith(prefix, StringComparison.Ordinal)) { host = host[prefix.Length..]; break; }
+        if (host.StartsWith("www.", StringComparison.Ordinal)) host = host[4..];
+        return host.Contains('.') ? host : null;
     }
 
     private static string Cut(string s, int n) => s.Length <= n ? s : s[..n];

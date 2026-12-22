@@ -75,12 +75,25 @@ public static class ContactFitScorer
     /// <summary>Lower-case, accent-free text with single spaces and a space at both ends, so keywords match on word boundaries.</summary>
     public static string Normalize(string value)
     {
-        var decomposed = value.Normalize(NormalizationForm.FormD);
+        var decomposed = StripSurrogates(value).Normalize(NormalizationForm.FormD);
         var sb = new StringBuilder(decomposed.Length);
         foreach (var c in decomposed)
             if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
                 sb.Append(char.IsLetterOrDigit(c) ? char.ToLowerInvariant(c) : ' ');
         return " " + Regex.Replace(sb.ToString(), @"\s+", " ").Trim() + " ";
+    }
+
+    /// <summary>Scraped or model text can carry lone surrogates, which make string.Normalize throw: they become spaces.</summary>
+    internal static string StripSurrogates(string value)
+    {
+        if (!value.Any(char.IsSurrogate)) return value;
+        var chars = value.ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+        {
+            if (char.IsHighSurrogate(chars[i]) && i + 1 < chars.Length && char.IsLowSurrogate(chars[i + 1])) { chars[i] = ' '; chars[i + 1] = ' '; i++; }
+            else if (char.IsSurrogate(chars[i])) chars[i] = ' ';
+        }
+        return new string(chars);
     }
 
     /// <summary>Whole-word keyword match on normalized text; a trailing '*' makes it a prefix match.</summary>

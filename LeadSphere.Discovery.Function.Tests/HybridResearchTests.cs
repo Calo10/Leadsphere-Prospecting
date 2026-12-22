@@ -103,8 +103,9 @@ public class HybridResearchTests
         DiscoveryBillingScope.Current!.ResearchQueryBudget = 3;
         var provider = Provider(search, store);
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => provider.SearchAsync("will fail", null, default));
+        var result = await provider.SearchAsync("will fail", null, default);
 
+        result.Limitation.Should().Be("provider_unavailable");
         DiscoveryBillingScope.Current.ResearchQueriesUsed.Should().Be(0);
         store.Month.Should().Be(0);
     }
@@ -174,5 +175,16 @@ public class HybridResearchTests
         LinkedInLookup.Match(results.Skip(1), "Jane Doe", "Acme Soft", "acmesoft.com").Should().BeNull();
         LinkedInLookup.Match(results.Take(1), "Jane Doe", "Different Inc", "different.com").Should().BeNull();
         LinkedInLookup.Match([R("https://acme.com/team", "Jane Doe Acme Soft")], "Jane Doe", "Acme Soft", "acmesoft.com").Should().BeNull();
+    }
+
+    [Fact]
+    public void Scraped_text_with_lone_surrogates_does_not_crash_the_verifier()
+    {
+        var broken = "Jane Doe \uD83D Chief Executive Officer \uDE00 acme \U0001F600";
+        var act = () => ContactEvidenceVerifier.NormalizeWithMap(broken);
+        act.Should().NotThrow();
+        var n = ContactEvidenceVerifier.NormalizeWithMap(broken).Normalized;
+        n.Should().Contain("jane doe").And.Contain("chief executive officer");
+        ContactFitScorer.Normalize("CEO \uD83D Founder").Should().Contain("ceo");
     }
 }

@@ -186,11 +186,15 @@ public sealed class SerpApiResearchProvider : IResearchProvider
         {
             results = await _search.SearchAsync(query, _options.ResultsPerQuery, context, ct, countAgainstBudget: false, providerOverride: "serpapi");
         }
-        catch
+        catch (Exception ex) when (ex is not Nexa.Billing.Client.BillingDeniedException)
         {
+            // Billing refusals propagate (partial results are reported by the caller). Anything else (timeout, 5xx, network) is a provider
+            // failure: the unit goes back, the job keeps its partial results, and the next delivery retries the same query.
             await _store.ReturnGlobalAsync(now, CancellationToken.None);
             scope?.GiveBackResearchQuery();
-            throw;
+            if (ex is OperationCanceledException && ct.IsCancellationRequested) throw;
+            _logger.LogWarning(ex, "Research provider request failed; returning a provider_unavailable limitation");
+            return ResearchResultSet.Empty("provider_unavailable");
         }
 
         try { await _store.PutAsync(key, "serp", null, JsonSerializer.Serialize(results), TimeSpan.FromDays(Math.Max(1, _options.CacheDays)), ct); }
