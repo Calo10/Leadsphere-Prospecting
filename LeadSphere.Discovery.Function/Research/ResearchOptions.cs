@@ -34,7 +34,9 @@ public sealed class ResearchOptions
     /// <summary>Selective LinkedIn lookups per contact (one billable request each) only for contacts at or above this fit (0-100).</summary>
     public int LinkedInLookupMinFit { get; set; } = 50;
     public int LinkedInLookupNamesPerQuery { get; set; } = 3;
-    public int LinkedInLookupsPerSearch { get; set; } = 30;
+    public int LinkedInLookupsPerSearch { get; set; } = 60;
+    /// <summary>One billable request per person (72% hit rate measured) instead of one per company naming several people (lower recall).</summary>
+    public bool LinkedInLookupPerPerson { get; set; } = true;
     /// <summary>When a company published no pattern, label the most common one (first.last@domain) as an "inferred" probable address (MX-checked, never outreach-eligible, never stored as the contact's email).</summary>
     public bool AssumeEmailPattern { get; set; } = true;
     /// <summary>A contact with no direct phone shows the company's main line (label "company line"); it is never presented as the person's direct number.</summary>
