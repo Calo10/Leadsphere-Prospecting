@@ -55,11 +55,19 @@ public sealed class CompanyContactStage : ICompanyContactStage
                 try
                 {
                     var found = await _people.DiscoverDecisionMakersAsync(target.Name, target.Domain, companyLinkedIn, cancellationToken);
-                    var people = ContactQualityFilter.MergeAndRank(found, site.WebsiteLinkedInContacts, companyLinkedIn)
+                    // Only people whose own headline places them at this company (the search also returns anyone who merely mentions it).
+                    var employed = found.Where(p => ContactVerification.WorksAt(p, target.Name, target.Domain)).ToList();
+                    var people = ContactQualityFilter.MergeAndRank(employed, site.WebsiteLinkedInContacts, companyLinkedIn)
                         .Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
-                    await _enrichment.EnrichAsync(people, site, target.Name, locationHint, cancellationToken, allowWebLookup: false);
-                    foreach (var person in people.Where(ContactQualityFilter.IsQualityContact).Where(ContactQualityFilter.HasReachableChannel))
+                    // No guessed addresses and no per-person web lookups: only what the company publishes.
+                    await _enrichment.EnrichAsync(people, site, target.Name, locationHint, cancellationToken, allowWebLookup: false, allowGuess: false);
+                    var inbox = ContactVerification.CompanyEmail(site);
+                    var line = ContactVerification.CompanyPhone(site);
+                    foreach (var person in people.Where(ContactQualityFilter.IsQualityContact))
                     {
+                        person.Email = string.IsNullOrWhiteSpace(person.Email) ? inbox : person.Email;
+                        person.Phone = line;
+                        if (!ContactQualityFilter.HasReachableChannel(person)) continue;
                         var validation = string.IsNullOrWhiteSpace(person.Email) ? null : await _emails.ValidateAsync(person.Email!, cancellationToken);
                         if (validation?.Status is "invalid" or "disposable") continue;
                         if (await _contacts.InsertAsync(message.OrgId, message.SearchId, target.CompanyId, person, validation, locationHint, companyLinkedIn, cancellationToken))
@@ -74,8 +82,12 @@ public sealed class CompanyContactStage : ICompanyContactStage
 
             if (stored == 0)
             {
-                var email = target.ModelEmail ?? site?.Emails.FirstOrDefault();
-                var phone = site?.Phones.FirstOrDefault() ?? target.ModelPhone;
+                // Published on the site first; the researched address only if its domain really receives mail.
+                var email = site is null ? null : ContactVerification.CompanyEmail(site);
+                if (email is null && !string.IsNullOrWhiteSpace(target.ModelEmail)
+                    && (await _emails.ValidateAsync(target.ModelEmail!, cancellationToken)).Status is "valid" or "risky")
+                    email = target.ModelEmail;
+                var phone = site is null ? null : ContactVerification.CompanyPhone(site);
                 if (!string.IsNullOrWhiteSpace(email) || !string.IsNullOrWhiteSpace(phone))
                 {
                     var company = new AiContactData { FullName = target.Name, FirstName = target.Name, Email = email, Phone = phone, JobTitle = "Company contact", AiSummary = target.BuySignal };
@@ -102,4 +114,39 @@ public sealed class CompanyContactStage : ICompanyContactStage
             return null;
         }
     }
+}
+
+/// <summary>Rules that keep only contact data that can be traced to the company.</summary>
+public static class ContactVerification
+{
+    private static readonly string[] InboxOrder = ["sales", "ventas", "info", "contact", "contacto", "hello", "hola"];
+
+    public static bool WorksAt(AiContactData person, string companyName, string domain)
+    {
+        var headline = Normalize(person.SourceTitle);
+        var snippet = Normalize(person.SourceSnippet);
+        var names = new[] { Normalize(CleanName(companyName)), Normalize(domain.Split('.')[0]) }.Where(n => n.Length >= 4).Distinct().ToList();
+        if (System.Text.RegularExpressions.Regex.IsMatch(headline, @"\b(former|formerly|ex|anterior)\b")) return false;
+        // The headline names the company, or the profile snippet states it as the current experience.
+        return names.Any(n => Contains(headline, n) || Contains(snippet, "experience " + n) || Contains(snippet, "experiencia " + n));
+    }
+
+    public static string? CompanyEmail(CompanyCandidate site) =>
+        InboxOrder.Select(p => site.PublishedEmails.FirstOrDefault(e => e.StartsWith(p + "@", StringComparison.OrdinalIgnoreCase))).FirstOrDefault(e => e is not null);
+
+    public static string? CompanyPhone(CompanyCandidate site) => site.TelPhones.FirstOrDefault(IsPlausiblePhone);
+
+    public static bool IsPlausiblePhone(string phone)
+    {
+        var digits = new string(phone.Where(char.IsDigit).ToArray());
+        return digits.Length is >= 8 and <= 13 && !System.Text.RegularExpressions.Regex.IsMatch(digits, @"(20[12]\d){2}");
+    }
+
+    private static string CleanName(string name) =>
+        System.Text.RegularExpressions.Regex.Replace(System.Text.RegularExpressions.Regex.Replace(name, @"\s*[\(\|–].*$| - .*$", ""), @"\b(inc|llc|ltd|s\.a\.|sa|corp|corporation|company)\b\.?", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    private static string Normalize(string? value) =>
+        string.Join(' ', System.Text.RegularExpressions.Regex.Split((value ?? "").ToLowerInvariant(), @"[^\p{L}\p{Nd}]+").Where(t => t.Length > 0));
+
+    private static bool Contains(string haystack, string needle) => (" " + haystack + " ").Contains(" " + needle + " ", StringComparison.Ordinal);
 }

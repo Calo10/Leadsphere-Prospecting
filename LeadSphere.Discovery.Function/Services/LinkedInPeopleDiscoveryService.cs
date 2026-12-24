@@ -199,7 +199,9 @@ public sealed class LinkedInPeopleDiscoveryService : ILinkedInPeopleDiscoverySer
                 LastName = parts.Length > 1 ? string.Join(' ', parts.Skip(1)) : null,
                 FullName = fullName,
                 JobTitle = jobTitle,
-                LinkedInUrl = profileUrl
+                LinkedInUrl = profileUrl,
+                SourceTitle = title,
+                SourceSnippet = result.Snippet
             };
         }
     }
