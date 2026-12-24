@@ -61,7 +61,7 @@ public sealed class CompanyContactStage : ICompanyContactStage
                         .Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
                     // No guessed addresses and no per-person web lookups: only what the company publishes.
                     await _enrichment.EnrichAsync(people, site, target.Name, locationHint, cancellationToken, allowWebLookup: false, allowGuess: false);
-                    var inbox = ContactVerification.CompanyEmail(site);
+                    var inbox = await CompanyInboxAsync(target, site, cancellationToken);
                     var line = ContactVerification.CompanyPhone(site);
                     foreach (var person in people.Where(ContactQualityFilter.IsQualityContact))
                     {
@@ -83,10 +83,7 @@ public sealed class CompanyContactStage : ICompanyContactStage
             if (stored == 0)
             {
                 // Published on the site first; the researched address only if its domain really receives mail.
-                var email = site is null ? null : ContactVerification.CompanyEmail(site);
-                if (email is null && !string.IsNullOrWhiteSpace(target.ModelEmail)
-                    && (await _emails.ValidateAsync(target.ModelEmail!, cancellationToken)).Status is "valid" or "risky")
-                    email = target.ModelEmail;
+                var email = await CompanyInboxAsync(target, site, cancellationToken);
                 var phone = site is null ? null : ContactVerification.CompanyPhone(site);
                 if (!string.IsNullOrWhiteSpace(email) || !string.IsNullOrWhiteSpace(phone))
                 {
@@ -98,6 +95,14 @@ public sealed class CompanyContactStage : ICompanyContactStage
             inserted += stored;
         }
         return inserted;
+    }
+
+    /// <summary>The company's general address: published on its site first, else the researched one if its domain really receives mail.</summary>
+    private async Task<string?> CompanyInboxAsync(ContactTarget target, CompanyCandidate? site, CancellationToken cancellationToken)
+    {
+        var published = site is null ? null : ContactVerification.CompanyEmail(site);
+        if (published is not null || string.IsNullOrWhiteSpace(target.ModelEmail)) return published;
+        return (await _emails.ValidateAsync(target.ModelEmail!, cancellationToken)).Status is "valid" or "risky" ? target.ModelEmail : null;
     }
 
     /// <summary>Null when the site cannot be read or the time budget is spent (the company then keeps the researched contact).</summary>
