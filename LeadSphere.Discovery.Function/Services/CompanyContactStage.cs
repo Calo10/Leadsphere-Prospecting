@@ -54,7 +54,7 @@ public sealed class CompanyContactStage : ICompanyContactStage
             {
                 try
                 {
-                    var found = await _people.DiscoverDecisionMakersAsync(target.Name, target.Domain, companyLinkedIn, cancellationToken);
+                    var found = await _people.DiscoverDecisionMakersAsync(ContactVerification.CleanName(target.Name), target.Domain, companyLinkedIn, cancellationToken);
                     // Only people whose own headline places them at this company (the search also returns anyone who merely mentions it).
                     var employed = found.Where(p => ContactVerification.WorksAt(p, target.Name, target.Domain)).ToList();
                     var people = ContactQualityFilter.MergeAndRank(employed, site.WebsiteLinkedInContacts, companyLinkedIn)
@@ -134,7 +134,8 @@ public static class ContactVerification
     public static string? CompanyEmail(CompanyCandidate site) =>
         InboxOrder.Select(p => site.PublishedEmails.FirstOrDefault(e => e.StartsWith(p + "@", StringComparison.OrdinalIgnoreCase))).FirstOrDefault(e => e is not null);
 
-    public static string? CompanyPhone(CompanyCandidate site) => site.TelPhones.FirstOrDefault(IsPlausiblePhone);
+    public static string? CompanyPhone(CompanyCandidate site) =>
+        site.TelPhones.FirstOrDefault(IsPlausiblePhone) ?? site.Phones.FirstOrDefault(p => p.StartsWith('+') && IsPlausiblePhone(p));
 
     public static bool IsPlausiblePhone(string phone)
     {
@@ -142,8 +143,8 @@ public static class ContactVerification
         return digits.Length is >= 8 and <= 13 && !System.Text.RegularExpressions.Regex.IsMatch(digits, @"(20[12]\d){2}");
     }
 
-    private static string CleanName(string name) =>
-        System.Text.RegularExpressions.Regex.Replace(System.Text.RegularExpressions.Regex.Replace(name, @"\s*[\(\|–].*$| - .*$", ""), @"\b(inc|llc|ltd|s\.a\.|sa|corp|corporation|company)\b\.?", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    public static string CleanName(string name) =>
+        System.Text.RegularExpressions.Regex.Replace(System.Text.RegularExpressions.Regex.Replace(name, @"\s*[\(\|–].*$| - .*$", ""), @"\b(inc|llc|ltd|s\.a\.|sa|corp|corporation|company)\b\.?|\s+CR$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
 
     private static string Normalize(string? value) =>
         string.Join(' ', System.Text.RegularExpressions.Regex.Split((value ?? "").ToLowerInvariant(), @"[^\p{L}\p{Nd}]+").Where(t => t.Length > 0));
