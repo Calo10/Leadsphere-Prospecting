@@ -16,7 +16,8 @@ public interface IContactDataEnrichmentService
         string companyName,
         string? locationHint,
         CancellationToken cancellationToken,
-        bool allowWebLookup = true);
+        bool allowWebLookup = true,
+        bool allowGuess = true);
 }
 
 public sealed class ContactDataEnrichmentService : IContactDataEnrichmentService
@@ -52,7 +53,8 @@ public sealed class ContactDataEnrichmentService : IContactDataEnrichmentService
         string companyName,
         string? locationHint,
         CancellationToken cancellationToken,
-        bool allowWebLookup = true)
+        bool allowWebLookup = true,
+        bool allowGuess = true)
     {
         var domain = candidate.Domain?.Trim().ToLowerInvariant();
         var companyPhones = candidate.Phones
@@ -85,7 +87,7 @@ public sealed class ContactDataEnrichmentService : IContactDataEnrichmentService
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(contact.Email) && !string.IsNullOrWhiteSpace(domain))
+            if (string.IsNullOrWhiteSpace(contact.Email) && allowGuess && !string.IsNullOrWhiteSpace(domain))
             {
                 var guessed = await GuessEmailAsync(contact, domain, usedEmails, cancellationToken);
                 if (guessed is not null)
