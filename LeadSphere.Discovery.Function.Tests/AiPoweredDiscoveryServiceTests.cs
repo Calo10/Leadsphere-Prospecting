@@ -64,9 +64,9 @@ public class AiPoweredDiscoveryServiceTests
             CancellationToken.None);
 
         companiesInserted.Should().BeGreaterThanOrEqualTo(3);
-        // A generic company inbox is a company channel, never an individual contact: no fake "Company contact" rows.
-        contactsInserted.Should().Be(0);
-        contacts.Inserted.Should().BeEmpty();
+        // Each company's email / phone from research is stored as its contact (original AI Search behaviour).
+        contactsInserted.Should().BeGreaterThanOrEqualTo(3);
+        contacts.Inserted.Should().NotBeEmpty();
         companies.Inserted.Should().HaveCountGreaterThanOrEqualTo(3);
         http.RequestCount.Should().BeGreaterThanOrEqualTo(1);
     }

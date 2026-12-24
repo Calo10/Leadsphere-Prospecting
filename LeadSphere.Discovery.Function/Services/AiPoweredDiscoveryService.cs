@@ -350,7 +350,25 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
                 // A generic company inbox or switchboard is a company channel, never an individual prospect: it is kept in the company's
                 // metadata (status "unverified" until the site shows it) instead of a fake "Company contact" row.
-                if (!string.IsNullOrWhiteSpace(lead.Company.Domain))
+                if (!contactStageOn)
+                {
+                    // Original behaviour: the company's email / phone from research is stored as its contact.
+                    if (!string.IsNullOrWhiteSpace(lead.Email) || !string.IsNullOrWhiteSpace(lead.Phone))
+                    {
+                        var contact = new AiContactData
+                        {
+                            FullName = lead.Company.Name,
+                            FirstName = lead.Company.Name,
+                            Email = lead.Email,
+                            Phone = lead.Phone,
+                            JobTitle = "Company contact",
+                            AiSummary = lead.BuySignal
+                        };
+                        if (await _contacts.InsertAsync(message.OrgId, message.SearchId, companyId, contact, emailValidation: null, locationHint, companyLinkedInUrl: null, cancellationToken))
+                            contactsInserted++;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(lead.Company.Domain))
                     batchTargets.Add(new ContactTarget(companyId, lead.Company.Name, lead.Company.Domain!, lead.FitScore, lead.BuySignal, lead.AiSummary, lead.Email, lead.Phone));
             }
 
