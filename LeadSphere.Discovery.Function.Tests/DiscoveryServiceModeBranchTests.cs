@@ -291,7 +291,7 @@ public class DiscoveryServiceModeBranchTests
             CompanyCandidate candidate,
             string companyName,
             string? locationHint,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, bool allowWebLookup = true)
             => Task.CompletedTask;
     }
 
