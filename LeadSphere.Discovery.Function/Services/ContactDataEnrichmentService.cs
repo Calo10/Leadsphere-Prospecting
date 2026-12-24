@@ -15,7 +15,8 @@ public interface IContactDataEnrichmentService
         CompanyCandidate candidate,
         string companyName,
         string? locationHint,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        bool allowWebLookup = true);
 }
 
 public sealed class ContactDataEnrichmentService : IContactDataEnrichmentService
@@ -50,7 +51,8 @@ public sealed class ContactDataEnrichmentService : IContactDataEnrichmentService
         CompanyCandidate candidate,
         string companyName,
         string? locationHint,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowWebLookup = true)
     {
         var domain = candidate.Domain?.Trim().ToLowerInvariant();
         var companyPhones = candidate.Phones
@@ -93,7 +95,7 @@ public sealed class ContactDataEnrichmentService : IContactDataEnrichmentService
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(contact.Email) && _options.EnableContactWebEnrichment)
+            if (string.IsNullOrWhiteSpace(contact.Email) && allowWebLookup && _options.EnableContactWebEnrichment)
             {
                 var found = await FindEmailViaWebAsync(contact, companyName, domain, usedEmails, cancellationToken);
                 if (found is not null)
@@ -103,7 +105,7 @@ public sealed class ContactDataEnrichmentService : IContactDataEnrichmentService
                 }
             }
 
-            if (string.IsNullOrWhiteSpace(contact.Phone) && _options.EnableContactWebEnrichment)
+            if (string.IsNullOrWhiteSpace(contact.Phone) && allowWebLookup && _options.EnableContactWebEnrichment)
             {
                 var phone = await FindPhoneViaWebAsync(contact, companyName, domain, locationHint, cancellationToken);
                 if (phone is not null)

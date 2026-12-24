@@ -48,8 +48,11 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
         IDiscoveryJobRepository? jobs = null,
         IAiContactDiscoveryService? contactDiscovery = null,
         LeadSphere.Discovery.Function.Research.IGroundedCompanyDiscovery? grounded = null,
-        IOptions<LeadSphere.Discovery.Function.Research.ResearchOptions>? research = null)
+        IOptions<LeadSphere.Discovery.Function.Research.ResearchOptions>? research = null,
+        ICompanyContactStage? websiteContacts = null,
+        IOptions<DiscoveryOptions>? discovery = null)
     {
+        _websiteContacts = discovery?.Value.WebsiteContacts == false ? null : websiteContacts;
         _grounded = grounded;
         _research = research?.Value ?? new LeadSphere.Discovery.Function.Research.ResearchOptions();
         _contactDiscovery = contactDiscovery;
@@ -66,6 +69,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
     private readonly LeadSphere.Discovery.Function.Billing.IDiscoveryAiMeter? _meter;
     private readonly IDiscoveryJobRepository? _jobs;
     private readonly IAiContactDiscoveryService? _contactDiscovery;
+    private readonly ICompanyContactStage? _websiteContacts;
     private readonly LeadSphere.Discovery.Function.Research.IGroundedCompanyDiscovery? _grounded;
     private readonly LeadSphere.Discovery.Function.Research.ResearchOptions _research;
 
@@ -350,7 +354,11 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
 
                 // A generic company inbox or switchboard is a company channel, never an individual prospect: it is kept in the company's
                 // metadata (status "unverified" until the site shows it) instead of a fake "Company contact" row.
-                if (!contactStageOn)
+                if (!contactStageOn && _websiteContacts is not null && !isPretest && search.TargetContacts && !string.IsNullOrWhiteSpace(lead.Company.Domain))
+                {
+                    batchTargets.Add(new ContactTarget(companyId, lead.Company.Name, lead.Company.Domain!, lead.FitScore, lead.BuySignal, lead.AiSummary, lead.Email, lead.Phone));
+                }
+                else if (!contactStageOn)
                 {
                     // Original behaviour: the company's email / phone from research is stored as its contact.
                     if (!string.IsNullOrWhiteSpace(lead.Email) || !string.IsNullOrWhiteSpace(lead.Phone))
@@ -372,7 +380,10 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                     batchTargets.Add(new ContactTarget(companyId, lead.Company.Name, lead.Company.Domain!, lead.FitScore, lead.BuySignal, lead.AiSummary, lead.Email, lead.Phone));
             }
 
-            contactsInserted += await RunContactStageAsync(batchTargets);
+            if (!contactStageOn && _websiteContacts is not null && batchTargets.Count > 0)
+                contactsInserted += await _websiteContacts.RunAsync(message, batchTargets, locationHint, cancellationToken);
+            else
+                contactsInserted += await RunContactStageAsync(batchTargets);
 
             if (capacityReached)
             {
