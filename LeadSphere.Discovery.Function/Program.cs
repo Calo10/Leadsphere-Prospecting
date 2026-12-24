@@ -46,6 +46,7 @@ var host = new HostBuilder()
         services.AddScoped<ILinkedInPeopleDiscoveryService, LinkedInPeopleDiscoveryService>();
         services.AddScoped<IContactLinkedInDiscoveryService, ContactLinkedInDiscoveryService>();
         services.AddScoped<IContactDataEnrichmentService, ContactDataEnrichmentService>();
+        services.AddScoped<ICompanyContactStage, CompanyContactStage>();
         services.AddScoped<ILogoResolutionService, LogoResolutionService>();
         services.AddScoped<IEmailValidationService, EmailValidationService>();
         services.AddScoped<IOpenAiExtractionService, OpenAiExtractionService>();
