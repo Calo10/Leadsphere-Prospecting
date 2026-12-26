@@ -13,7 +13,8 @@ public interface ILinkedInPeopleDiscoveryService
         string companyName,
         string? domain,
         string? linkedInCompanyUrl,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? country = null);
     Task<IReadOnlyList<AiContactData>> DiscoverMatchingPeopleAsync(
         SearchRecord search,
         WebSearchContext? context,
@@ -66,7 +67,8 @@ public sealed class LinkedInPeopleDiscoveryService : ILinkedInPeopleDiscoverySer
         string companyName,
         string? domain,
         string? linkedInCompanyUrl,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? country = null)
     {
         var contacts = new List<AiContactData>();
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -74,7 +76,8 @@ public sealed class LinkedInPeopleDiscoveryService : ILinkedInPeopleDiscoverySer
         var targetCount = Math.Min(_options.MaxContactsPerCompany, 12);
 
         var roleClause = string.Join(" OR ", DecisionQueries);
-        var query = $"site:linkedin.com/in \"{cleanName}\" ({roleClause})";
+        var place = string.IsNullOrWhiteSpace(country) ? "" : $" \"{country}\"";
+        var query = $"site:linkedin.com/in \"{cleanName}\"{place} ({roleClause})";
         await CollectFromQueryAsync(query, linkedInCompanyUrl, contacts, seenUrls, maxResults: 10, cancellationToken);
 
         _logger.LogInformation("Discovered {Count} LinkedIn decision-makers for {Company}", contacts.Count, cleanName);

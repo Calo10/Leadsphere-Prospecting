@@ -262,7 +262,7 @@ public class DiscoveryServiceModeBranchTests
             string companyName,
             string? domain,
             string? linkedInCompanyUrl,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, string? country = null)
             => Task.FromResult<IReadOnlyList<AiContactData>>([]);
 
         public Task<IReadOnlyList<AiContactData>> DiscoverMatchingPeopleAsync(
