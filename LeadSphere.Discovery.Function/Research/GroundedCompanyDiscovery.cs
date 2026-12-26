@@ -173,7 +173,7 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             + "not articles, rankings, directories, job boards, marketplaces or investors. The pattern that returned the most distinct real organizations per request (measured: 5-8 per request versus 1-2 for free-text queries) is: "
             + "\"about us\" \"<specific sub-type of organization>\" \"<one need or technology phrase the organization would write about itself>\" \"our team\" (each part in double quotes). "
             + "Use a DIFFERENT specific sub-type in every query (for healthcare: community health center, behavioral health practice, dental group, urgent care, home health agency, physical therapy, imaging center, pediatric practice, senior living...; "
-            + "for software buyers: logistics operator, regional bank, property manager, manufacturer...). Cover the ICP's sub-types broadly instead of repeating one. Add a US state or city name to at most a quarter of the queries. "
+            + "for software buyers: logistics operator, regional bank, property manager, manufacturer...). Cover the ICP's sub-types broadly instead of repeating one. LOCATION: if the profile names a country, region or city, EVERY query must include it in double quotes and be written in the language companies there use on their own sites; only when it names none, add a US state or city to at most a quarter of the queries. "
             + "First decide which side the ICP describes. If it describes companies that SELL something (vendors, agencies, studios), use their own service wording as the sub-type. If it describes BUYERS or companies with a need, "
             + "do NOT query the vendors that serve them: query the buyers' own about pages. Never use the words best, top, list, ranking, directory or 'companies in'. Reply JSON: {\"queries\":[\"...\"]} ordered from most to least "
             + "likely to return distinct matching organizations.";
@@ -209,6 +209,7 @@ public sealed class GroundedCompanyDiscovery : IGroundedCompanyDiscovery
             + "fit 0..1 against the profile, buySignal only if the snippet shows one (hiring, funding, expansion...), summary one short sentence. "
             + "If size or stage is not stated, do not penalize it (use 0.4-0.6 when the type matches). Fit must respect WHICH SIDE the profile describes: if the profile describes buyers/companies with a need and this company is a vendor that sells that service, "
             + "or the reverse, fit is 0.1 or lower. A company that fits the profile only loosely gets 0.3-0.5; a clear match 0.7+. "
+            + "If the profile names a country, region or city, a company gets fit 0.1 or lower unless the title, snippet, domain (for example its country suffix) or address shows it is based or has an office there. "
             + "Reply JSON: {\"results\":[{\"i\":0,\"company\":true,\"name\":\"\",\"industry\":null,\"location\":null,\"fit\":0.0,\"buySignal\":null,\"summary\":\"\"}]} "
             + "with one item per input index.";
         var sb = new StringBuilder("Profile: " + icp + "\n\nResults:\n");
