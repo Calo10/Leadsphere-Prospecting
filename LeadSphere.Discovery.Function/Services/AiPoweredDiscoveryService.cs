@@ -358,25 +358,7 @@ public sealed class AiPoweredDiscoveryService : IAiPoweredDiscoveryService
                 {
                     batchTargets.Add(new ContactTarget(companyId, lead.Company.Name, lead.Company.Domain!, lead.FitScore, lead.BuySignal, lead.AiSummary, lead.Email, lead.Phone));
                 }
-                else if (!contactStageOn)
-                {
-                    // Original behaviour: the company's email / phone from research is stored as its contact.
-                    if (!string.IsNullOrWhiteSpace(lead.Email) || !string.IsNullOrWhiteSpace(lead.Phone))
-                    {
-                        var contact = new AiContactData
-                        {
-                            FullName = lead.Company.Name,
-                            FirstName = lead.Company.Name,
-                            Email = lead.Email,
-                            Phone = lead.Phone,
-                            JobTitle = "Company contact",
-                            AiSummary = lead.BuySignal
-                        };
-                        if (await _contacts.InsertAsync(message.OrgId, message.SearchId, companyId, contact, emailValidation: null, locationHint, companyLinkedInUrl: null, cancellationToken))
-                            contactsInserted++;
-                    }
-                }
-                else if (!string.IsNullOrWhiteSpace(lead.Company.Domain))
+                else if (contactStageOn && !string.IsNullOrWhiteSpace(lead.Company.Domain))
                     batchTargets.Add(new ContactTarget(companyId, lead.Company.Name, lead.Company.Domain!, lead.FitScore, lead.BuySignal, lead.AiSummary, lead.Email, lead.Phone));
             }
 

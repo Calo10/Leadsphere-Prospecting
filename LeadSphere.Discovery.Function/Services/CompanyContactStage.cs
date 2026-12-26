@@ -54,14 +54,15 @@ public sealed class CompanyContactStage : ICompanyContactStage
             {
                 try
                 {
-                    var found = await _people.DiscoverDecisionMakersAsync(ContactVerification.CleanName(target.Name), target.Domain, companyLinkedIn, cancellationToken);
+                    var (brand, country) = ContactVerification.SplitCountry(ContactVerification.CleanName(target.Name), target.Name);
+                    var found = await _people.DiscoverDecisionMakersAsync(brand, target.Domain, companyLinkedIn, cancellationToken, country);
                     // Only people whose own headline places them at this company (the search also returns anyone who merely mentions it).
-                    var employed = found.Where(p => ContactVerification.WorksAt(p, target.Name, target.Domain)).ToList();
+                    var employed = found.Where(p => ContactVerification.WorksAt(p, brand, target.Domain)).ToList();
                     var people = ContactQualityFilter.MergeAndRank(employed, site.WebsiteLinkedInContacts, companyLinkedIn)
                         .Take(Math.Max(1, _options.MaxContactsPerCompany)).ToList();
                     // No guessed addresses and no per-person web lookups: only what the company publishes.
                     await _enrichment.EnrichAsync(people, site, target.Name, locationHint, cancellationToken, allowWebLookup: false, allowGuess: false);
-                    var inbox = await CompanyInboxAsync(target, site, cancellationToken);
+                    var inbox = ContactVerification.CompanyEmail(site);
                     var line = ContactVerification.CompanyPhone(site);
                     foreach (var person in people.Where(ContactQualityFilter.IsQualityContact))
                     {
@@ -83,7 +84,8 @@ public sealed class CompanyContactStage : ICompanyContactStage
             if (stored == 0)
             {
                 // Published on the site first; the researched address only if its domain really receives mail.
-                var email = await CompanyInboxAsync(target, site, cancellationToken);
+                // Only what the company publishes on its own site; the model's address and phone are never stored.
+                var email = site is null ? null : ContactVerification.CompanyEmail(site);
                 var phone = site is null ? null : ContactVerification.CompanyPhone(site);
                 if (!string.IsNullOrWhiteSpace(email) || !string.IsNullOrWhiteSpace(phone))
                 {
@@ -95,14 +97,6 @@ public sealed class CompanyContactStage : ICompanyContactStage
             inserted += stored;
         }
         return inserted;
-    }
-
-    /// <summary>The company's general address: published on its site first, else the researched one if its domain really receives mail.</summary>
-    private async Task<string?> CompanyInboxAsync(ContactTarget target, CompanyCandidate? site, CancellationToken cancellationToken)
-    {
-        var published = site is null ? null : ContactVerification.CompanyEmail(site);
-        if (published is not null || string.IsNullOrWhiteSpace(target.ModelEmail)) return published;
-        return (await _emails.ValidateAsync(target.ModelEmail!, cancellationToken)).Status is "valid" or "risky" ? target.ModelEmail : null;
     }
 
     /// <summary>Null when the site cannot be read or the time budget is spent (the company then keeps the researched contact).</summary>
@@ -125,6 +119,22 @@ public sealed class CompanyContactStage : ICompanyContactStage
 public static class ContactVerification
 {
     private static readonly string[] InboxOrder = ["sales", "ventas", "info", "contact", "contacto", "hello", "hola"];
+
+    private static readonly string[] Countries =
+    [
+        "Costa Rica", "Panamá", "Panama", "Guatemala", "El Salvador", "Honduras", "Nicaragua", "República Dominicana", "Dominican Republic", "Puerto Rico",
+        "México", "Mexico", "Colombia", "Perú", "Peru", "Chile", "Argentina", "Ecuador", "Uruguay", "Paraguay", "Bolivia", "Venezuela", "Brasil", "Brazil",
+        "United States", "Canada", "España", "Spain",
+    ];
+
+    /// <summary>"Grey Group Costa Rica" is a company ("Grey Group") in a place: searching the whole string finds nobody.</summary>
+    public static (string Brand, string? Country) SplitCountry(string cleanName, string fullName)
+    {
+        var country = Countries.FirstOrDefault(c => fullName.Contains(c, StringComparison.OrdinalIgnoreCase));
+        if (country is null) return (cleanName, null);
+        var brand = System.Text.RegularExpressions.Regex.Replace(cleanName, System.Text.RegularExpressions.Regex.Escape(country), "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim(' ', '-', ',');
+        return brand.Length >= 3 ? (brand, country) : (cleanName, null);
+    }
 
     public static bool WorksAt(AiContactData person, string companyName, string domain)
     {
