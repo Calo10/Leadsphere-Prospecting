@@ -98,11 +98,12 @@ public sealed class CompanyContactStage : ICompanyContactStage
         return inserted;
     }
 
-    /// <summary>The company's general address: published on its site first, else the researched one if its domain really receives mail.</summary>
+    /// <summary>The company's general address: published on its site first, else the researched one, only when the company site actually answers.</summary>
     private async Task<string?> CompanyInboxAsync(ContactTarget target, CompanyCandidate? site, CancellationToken cancellationToken)
     {
         var published = site is null ? null : ContactVerification.CompanyEmail(site);
-        if (published is not null || string.IsNullOrWhiteSpace(target.ModelEmail)) return published;
+        // A site we could not read proves nothing about the domain: never store a researched address for it.
+        if (published is not null || string.IsNullOrEmpty(site?.HomepageHtml) || string.IsNullOrWhiteSpace(target.ModelEmail)) return published;
         return (await _emails.ValidateAsync(target.ModelEmail!, cancellationToken)).Status is "valid" or "risky" ? target.ModelEmail : null;
     }
 
