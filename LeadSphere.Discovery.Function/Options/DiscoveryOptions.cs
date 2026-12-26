@@ -28,6 +28,11 @@ public sealed class DiscoveryOptions
     public double MinContactFitScore { get; set; } = 0.45;
     public int PretestMaxResults { get; set; } = 3;
 
+    /// <summary>AI Search companies get the original web pipeline's contacts (LinkedIn people + website email / phone).</summary>
+    public bool WebsiteContacts { get; set; } = true;
+    /// <summary>Time budget per delivery for reading company websites.</summary>
+    public int WebsiteContactsMaxSeconds { get; set; } = 900;
+
     /// <summary>
     /// Enforced search depth only: raw candidates fetched per company of depth (dedupe and the relevance filter drop part of them; both are
     /// free and never consume depth). 1.5 = 150 raw candidates for a depth of 100. Estimated, to be tuned with measured yields.

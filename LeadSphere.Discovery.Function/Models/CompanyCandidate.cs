@@ -2,6 +2,10 @@ namespace LeadSphere.Discovery.Function.Models;
 
 public sealed class CompanyCandidate
 {
+    /// <summary>Every address published on the company's own site (including info@/sales@).</summary>
+    public List<string> PublishedEmails { get; set; } = [];
+    /// <summary>Numbers the site itself marks as telephone links.</summary>
+    public List<string> TelPhones { get; set; } = [];
     public string Name { get; set; } = string.Empty;
     public string? Website { get; set; }
     public string? Domain { get; set; }
@@ -63,6 +67,9 @@ public sealed class AiContactData
     public string? Phone { get; set; }
     public string? JobTitle { get; set; }
     public string? LinkedInUrl { get; set; }
+    /// <summary>Raw search-result headline and snippet the person came from, used to check they really work at the company.</summary>
+    public string? SourceTitle { get; set; }
+    public string? SourceSnippet { get; set; }
     public double? FitScore { get; set; }
     public string? AiSummary { get; set; }
     /// <summary>Evidence-backed discovery details (AI Search only): where each data point comes from and how it was verified.</summary>

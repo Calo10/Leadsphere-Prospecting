@@ -59,6 +59,8 @@ public sealed class WebScraperService : IWebScraperService
         var textChunks = new List<string>();
         var emails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var phones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var linkedEmails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var telPhones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var socialLinks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var websiteLinkedInContacts = new List<AiContactData>();
         var logoCandidates = new List<string>();
@@ -101,8 +103,13 @@ public sealed class WebScraperService : IWebScraperService
                 phones.Add(match.Value);
 
             ExtractMailtoAndTel(html, emails, phones);
+            ExtractMailtoAndTel(html, linkedEmails, telPhones);
         }
 
+        candidate.PublishedEmails = linkedEmails.Concat(emails)
+            .Where(e => !string.IsNullOrWhiteSpace(domain) && e.EndsWith($"@{domain}", StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(30).ToList();
+        candidate.TelPhones = PhoneNormalizer.NormalizeMany(telPhones, locationHint).Take(5).ToList();
         candidate.RawText = string.Join("\n\n", textChunks.Take(6));
         // Keep personal emails for contact matching, plus any domain emails that look personal.
         candidate.Emails = emails
