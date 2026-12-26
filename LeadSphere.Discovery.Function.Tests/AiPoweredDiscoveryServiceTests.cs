@@ -65,8 +65,8 @@ public class AiPoweredDiscoveryServiceTests
 
         companiesInserted.Should().BeGreaterThanOrEqualTo(3);
         // Each company's email / phone from research is stored as its contact (original AI Search behaviour).
-        contactsInserted.Should().BeGreaterThanOrEqualTo(3);
-        contacts.Inserted.Should().NotBeEmpty();
+        contactsInserted.Should().Be(0, "contact data the model states is never stored");
+        contacts.Inserted.Should().BeEmpty();
         companies.Inserted.Should().HaveCountGreaterThanOrEqualTo(3);
         http.RequestCount.Should().BeGreaterThanOrEqualTo(1);
     }
